@@ -14,7 +14,7 @@ from ckan.tests import helpers, factories
 
 from unittest import mock
 
-from ckanext.xloader import jobs
+from ckanext.xloader import db, jobs
 
 
 _TEST_FILE_CONTENT = "x, y\n1,2\n2,4\n3,6\n4,8\n5,10"
@@ -106,6 +106,14 @@ class TestXLoaderJobs(helpers.FunctionalRQTestBase):
 
         resource = helpers.call_action("resource_show", id=data["metadata"]["resource_id"])
         assert resource["datastore_contains_all_records_of_source_file"]
+
+    def test_xloader_data_into_datastore_saves_the_log(self, cli, data):
+        job = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", get_response):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        messages = [log["message"] for log in db.get_job(job.id)["logs"]]
+        assert "Express Load completed" in messages
 
     # Set the ckanext.xloader.site_url in the config
     @pytest.mark.ckan_config("ckanext.xloader.site_url", 'http://xloader-site-url')
