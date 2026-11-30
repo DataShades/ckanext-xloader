@@ -504,10 +504,10 @@ def create_column_indexes(fields, resource_id, logger):
         fields=fields,
     )
     engine = get_write_engine()
-    connection = context['connection'] = engine.connect()
-
-    create_indexes(context, data_dict)
-    _enable_fulltext_trigger(connection, resource_id)
+    with engine.begin() as connection:
+        context['connection'] = connection
+        create_indexes(context, data_dict)
+        _enable_fulltext_trigger(connection, resource_id)
 
     logger.info('...column indexes created.')
 
@@ -867,9 +867,9 @@ def calculate_record_count(resource_id, logger):
     '''
     logger.info('Calculating record count (running ANALYZE on the table)')
     engine = get_write_engine()
-    conn = engine.connect()
-    conn.execute(sa.text("ANALYZE \"{resource_id}\";"
-                         .format(resource_id=resource_id)))
+    with engine.begin() as conn:
+        conn.execute(sa.text("ANALYZE \"{resource_id}\";"
+                             .format(resource_id=resource_id)))
 
 
 def identifier(s, escape_binds=False):

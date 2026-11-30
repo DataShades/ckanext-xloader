@@ -159,6 +159,47 @@ class TestLoadCsv(TestLoadBase):
             == "'-01':2,3 '1':4 '2011':1 'galway':5"
         )
 
+    def test_column_indexes_and_fulltext_trigger_are_saved(self, Session):
+        csv_filepath = get_sample_filepath("simple.csv")
+        resource_id = factories.Resource()['id']
+        fields = loader.load_csv(
+            csv_filepath,
+            resource_id=resource_id,
+            mimetype="text/csv",
+            logger=logger,
+        )
+        loader.create_column_indexes(
+            fields=fields, resource_id=resource_id, logger=logger
+        )
+
+        c = Session.connection()
+        indexes = c.execute(sa.text(
+            "SELECT indexname FROM pg_indexes WHERE tablename = :table"
+        ), {"table": resource_id}).scalars().all()
+        trigger = c.execute(sa.text(
+            "SELECT tgenabled FROM pg_trigger"
+            " WHERE tgrelid = CAST(:table AS regclass) AND tgname = 'zfulltext'"
+        ), {"table": '"{}"'.format(resource_id)}).scalar()
+        assert [index for index in indexes if not index.endswith("_pkey")]
+        assert trigger == "O"
+
+    def test_calculate_record_count_saves_the_table_statistics(self, Session):
+        csv_filepath = get_sample_filepath("simple.csv")
+        resource_id = factories.Resource()['id']
+        loader.load_csv(
+            csv_filepath,
+            resource_id=resource_id,
+            mimetype="text/csv",
+            logger=logger,
+        )
+
+        loader.calculate_record_count(resource_id=resource_id, logger=logger)
+
+        statistics = Session.connection().execute(sa.text(
+            "SELECT count(*) FROM pg_stats WHERE tablename = :table"
+        ), {"table": resource_id}).scalar()
+        assert statistics > 0
+
     # test disabled by default to avoid adding large file to repo and slow test
     @pytest.mark.skip
     def test_boston_311_complete(self):

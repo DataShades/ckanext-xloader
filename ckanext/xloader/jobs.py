@@ -657,7 +657,7 @@ class StoringHandler(logging.Handler):
         self.input = input
 
     def emit(self, record):
-        with db.ENGINE.connect() as conn:
+        with db.ENGINE.begin() as conn:
             # Turn strings into unicode to stop SQLAlchemy
             # "Unicode type received non-unicode bind param value" warnings.
             message = str(record.getMessage())
