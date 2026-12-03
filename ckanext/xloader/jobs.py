@@ -21,9 +21,12 @@ import sqlalchemy as sa
 from ckan.lib.jobs import DEFAULT_QUEUE_NAME
 from ckan.plugins.toolkit import get_action, asbool, enqueue_job, ObjectNotFound, config, h
 
-from . import db, loader
+from . import db, loader, stata
 from .job_exceptions import JobError, HTTPError, DataTooBigError, FileCouldNotBeLoadedError, LoaderError, XLoaderTimeoutError
-from .utils import cleanup_temp_file, datastore_resource_exists, set_resource_metadata, modify_input_url
+from .utils import (
+    READ_ONLY_URL_TYPE, cleanup_temp_file, datastore_resource_exists, set_resource_metadata, modify_input_url,
+    uploads_as_read_only_tables,
+)
 
 
 from ckan.lib.api_token import get_user_from_token
@@ -266,13 +269,22 @@ def xloader_data_into_datastore_(input, job_dict, logger):
                                                   logger)
 
     try:
+        file_format = (resource.get('format') or '').lower()
+        read_only_table = uploads_as_read_only_tables() and file_format in ('csv', 'dta')
+        read_only = _read_only(resource) if read_only_table else {}
         if (resource.get('hash') == file_hash
-                and not data.get('ignore_hash')):
+                and not data.get('ignore_hash') and not read_only):
             logger.info('Ignoring resource - the file hash hasn\'t changed: '
                         '{hash}.'.format(hash=file_hash))
             return
         logger.info('File hash: %s', file_hash)
         resource['hash'] = file_hash
+
+        if read_only_table and file_format == 'dta':
+            _load_dta_schema(tmp_file.name, resource, logger)
+            return
+        if read_only:
+            update_resource(dict(read_only, id=resource['id']), patch_only=True)
 
         def direct_load(allow_type_guessing=False):
             fields = loader.load_csv(
@@ -280,7 +292,8 @@ def xloader_data_into_datastore_(input, job_dict, logger):
                 resource_id=resource['id'],
                 mimetype=resource.get('format'),
                 allow_type_guessing=allow_type_guessing,
-                logger=logger)
+                logger=logger,
+                read_types=read_only_table and file_format == 'csv')
             loader.calculate_record_count(
                 resource_id=resource['id'], logger=logger)
             set_datastore_active(data, resource, logger)
@@ -354,6 +367,41 @@ def xloader_data_into_datastore_(input, job_dict, logger):
     logger.info('Express Load completed')
 
 
+def _read_only(resource):
+    '''The url_type change that makes an uploaded file's resource read-only (tabledesigner-ro).
+
+    It comes before the table is created: the table designer column settings are kept
+    only for table designer resources. Linked files keep their url_type,
+    so that their Download still goes to the link.
+    '''
+    return {'url_type': READ_ONLY_URL_TYPE} if resource.get('url_type') == 'upload' else {}
+
+
+def _load_dta_schema(filepath, resource, logger):
+    '''Creates the table of a Stata .dta file without its rows and fills the resource details from it.'''
+    logger.info('Reading the Stata file metadata')
+    metadata = stata.read_metadata(filepath)
+    details = {key: metadata[key] for key in ('name', 'description', 'data_timestamp') if metadata[key]}
+    details.update(_read_only(resource))
+    if details:
+        update_resource(dict(details, id=resource['id']), patch_only=True)
+    loader.create_empty_table(resource['id'], metadata['fields'], logger)
+    update_resource(resource={'id': resource['id'], 'hash': resource['hash']}, patch_only=True)
+    logger.info('Created the table of the Stata file, without its rows')
+
+
+def _sends_api_token(resource):
+    '''Whether the download carries the API token, so that private files can be read.
+
+    CKAN always points the url of an upload at this site, but not the url of a
+    read-only table, so that one gets the token only when it is on this site.
+    '''
+    url_type = resource.get('url_type')
+    if url_type == READ_ONLY_URL_TYPE:
+        return urlsplit(resource.get('url') or '')[:2] == urlsplit(config.get('ckan.site_url'))[:2]
+    return url_type in ('upload', 'file')
+
+
 def _download_resource_data(resource, data, api_key, logger):
     '''Downloads the resource['url'] as a tempfile.
 
@@ -385,7 +433,7 @@ def _download_resource_data(resource, data, api_key, logger):
     cl = None
     try:
         headers = {}
-        if resource.get('url_type') in ('upload', 'file'):
+        if _sends_api_token(resource):
             # If this is an uploaded file to CKAN, authenticate the request,
             # otherwise we won't get file from private resources
             headers[apitoken_header_name] = api_key

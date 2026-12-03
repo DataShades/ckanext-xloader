@@ -241,6 +241,19 @@ only be available to users in the form of the original download/link).
 Case insensitive. Defaults are listed in utils.py.
 
 
+#### ckanext.xloader.uploads_as_read_only_tables
+
+Default value: `False`
+
+Uploaded CSV and Stata .dta files become read-only table designer tables
+(url_type `tabledesigner-ro`). CSV column types are read with pandas instead
+of loading every column as text. .dta joins the default formats: its table gets
+the file's columns without rows, and the resource gets the file's label, notes
+and timestamp as its name, description and data_timestamp. The site must serve
+the uploaded file of `tabledesigner-ro` resources, as CKAN does it only for
+`upload`.
+
+
 #### ckanext.xloader.max_content_length
 
 Example:

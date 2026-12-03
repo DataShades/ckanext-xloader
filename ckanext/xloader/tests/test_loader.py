@@ -780,6 +780,41 @@ class TestLoadCsv(TestLoadBase):
                 logger=logger,
             )
 
+    def test_reload_with_read_types_has_no_fallback(self, Session):
+        resource_id = factories.Resource()['id']
+        loader.load_csv(
+            get_sample_filepath("simple.csv"),
+            resource_id=resource_id,
+            mimetype="text/csv",
+            logger=logger,
+            read_types=True,
+        )
+
+        fields = loader.load_csv(
+            get_sample_filepath("simple-with-extra-column.csv"),
+            resource_id=resource_id,
+            mimetype="text/csv",
+            allow_type_guessing=True,
+            logger=logger,
+            read_types=True,
+        )
+
+        assert [(field["id"], field["type"]) for field in fields] == [
+            ("date", "date"), ("temperature", "int8"), ("place", "text"), ("foo", "int8")
+        ]
+
+    def test_read_types_loads_standard_dates(self, Session, tmp_path):
+        path = tmp_path / "dates.csv"
+        path.write_text("day,moment\n2020-01-31,2020-01-31\n2021-06-01,2021-06-01T09:30:00\n")
+        resource_id = factories.Resource()['id']
+
+        loader.load_csv(str(path), resource_id=resource_id, mimetype="text/csv", logger=logger, read_types=True)
+
+        assert self._get_records(Session, resource_id) == [
+            (1, datetime.date(2020, 1, 31), datetime.datetime(2020, 1, 31)),
+            (2, datetime.date(2021, 6, 1), datetime.datetime(2021, 6, 1, 9, 30)),
+        ]
+
     @pytest.mark.skipif(
         not p.toolkit.check_ckan_version(min_version="2.7"),
         reason="Requires CKAN 2.7 - see https://github.com/ckan/ckan/pull/3557",

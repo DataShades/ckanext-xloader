@@ -211,6 +211,12 @@ class xloaderPlugin(plugins.SingletonPlugin):
                 "xloadered"
             )
             return
+        if resource_dict["url_type"] == utils.READ_ONLY_URL_TYPE:
+            log.debug(
+                "Skipping xloading resource %s because its read-only "
+                "table was already made from its file", resource_dict["id"]
+            )
+            return
         if resource_dict["url_type"] in ("datapusher", "xloader"):
             log.debug(
                 "Skipping xloading resource {id} because "

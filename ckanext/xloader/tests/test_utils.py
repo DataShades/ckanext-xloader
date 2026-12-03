@@ -68,3 +68,10 @@ def test_modify_input_url_no_xloader_site():
     url = "https://ckan.example.org/dataset"
     with patch.dict(toolkit.config, {"ckan.site_url": "https://ckan.example.org", "ckanext.xloader.site_url": None}):
         assert utils.modify_input_url(url) == url
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_dta_is_loaded_only_with_uploads_as_read_only_tables(ckan_config, monkeypatch, enabled):
+    monkeypatch.setitem(ckan_config, "ckanext.xloader.uploads_as_read_only_tables", enabled)
+
+    assert utils.XLoaderFormats.is_it_an_xloader_format("DTA") is enabled

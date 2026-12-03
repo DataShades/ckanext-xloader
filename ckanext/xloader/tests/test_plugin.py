@@ -60,6 +60,25 @@ class TestNotify(object):
 
         assert func.called
 
+    def test_no_submit_for_read_only_table_designer_resources(self, monkeypatch):
+        func = mock.Mock()
+        monkeypatch.setitem(_actions, "xloader_submit", func)
+
+        dataset = factories.Dataset()
+        resource = helpers.call_action(
+            "resource_create",
+            {},
+            package_id=dataset["id"],
+            url="http://example.com/file.csv",
+            format="CSV",
+            url_type="tabledesigner-ro",
+        )
+        helpers.call_action(
+            "resource_patch", {}, id=resource["id"], url="http://example.com/other.csv"
+        )
+
+        assert not func.called
+
     @pytest.mark.ckan_config("ckanext.xloader.validation.requires_successful_report", True)
     def test_require_validation(self, monkeypatch):
         func = mock.Mock()
