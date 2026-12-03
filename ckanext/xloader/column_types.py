@@ -1,10 +1,14 @@
-"""The column types of the tables xloader makes: read by pandas for CSV files, and their table designer types."""
+"""Read CSV files with pandas, their rows in chunks and their column types, and the table designer types."""
 
 from __future__ import annotations
 
-from typing import Any
+import codecs
+from dataclasses import dataclass
+from typing import Any, Iterator
 
 import pandas as pd
+
+from .job_exceptions import LoaderError
 
 TABLE_DESIGNER_TYPES = {
     "text": "text",
@@ -15,7 +19,9 @@ TABLE_DESIGNER_TYPES = {
     "timestamp": "timestamp",
 }
 
-_CHUNK_ROWS = 100_000
+CHUNK_ROWS = 10_000
+_FALLBACK_ENCODING = "cp1252"
+_FALLBACK_ERRORS = "xloader_fallback_encoding"
 _BOOLEANS = {"True", "TRUE", "true", "False", "FALSE", "false"}
 _LEADING_ZERO = r"\s*[-+]?0\d"
 _DATE_FORMAT = "%Y-%m-%d"
@@ -32,8 +38,27 @@ def add_table_designer_types(fields: list[dict[str, Any]]) -> None:
         field.setdefault("tdtype", TABLE_DESIGNER_TYPES.get(field["type"], "text"))
 
 
-def read_csv_types(filepath: str, encoding: str, delimiter: str, header_row: int, column_count: int) -> list[str]:
-    """The datastore type of each of the first `column_count` columns of a CSV file.
+@dataclass
+class CsvLayout:
+    """How to read a CSV file: its encoding and delimiter, the place of its header among the rows
+    with values, its number of header cells, and the positions of the ones with a name."""
+
+    encoding: str
+    delimiter: str
+    header_row: int
+    width: int
+    named: list[int]
+
+
+def _decode_as_fallback(error: UnicodeDecodeError) -> tuple[str, int]:
+    return error.object[error.start:error.end].decode(_FALLBACK_ENCODING), error.end
+
+
+codecs.register_error(_FALLBACK_ERRORS, _decode_as_fallback)
+
+
+def read_csv_types(filepath: str, layout: CsvLayout) -> list[str]:
+    """The datastore type of each named column of a CSV file.
 
     pandas reads the file as text in chunks, and a column takes the most general type of its chunks:
     text when they disagree or the column has no values. Only empty cells count as missing,
@@ -42,25 +67,61 @@ def read_csv_types(filepath: str, encoding: str, delimiter: str, header_row: int
     Dates count only in the standard forms 2020-01-31 and 2020-01-31 08:30:00,
     as other forms such as 01/02/2020 are ambiguous.
     """
-    found: list[set[str]] = [set() for _ in range(column_count)]
+    found: list[set[str]] = [set() for _ in layout.named]
+    for chunk in _read_chunks(filepath, layout):
+        for index, (_name, column) in enumerate(chunk.items()):
+            if column.notna().any():
+                found[index].add(_type(column.dropna()))
+    return [_most_general(types) for types in found]
+
+
+def read_csv_rows(filepath: str, layout: CsvLayout, columns: list[str], strip: list[str]) -> Iterator[pd.DataFrame]:
+    """The rows of a CSV file as text, in chunks of its named columns, called `columns`.
+
+    The cells of the `strip` columns lose their leading and trailing spaces, and cells left empty are missing.
+    """
+    for chunk in _read_chunks(filepath, layout):
+        chunk = chunk.set_axis(columns, axis=1)
+        for name in strip:
+            stripped = chunk[name].str.strip()
+            chunk[name] = stripped.where(stripped != "")
+        yield chunk
+
+
+def _read_chunks(filepath: str, layout: CsvLayout) -> Iterator[pd.DataFrame]:
+    """The rows after the header in chunks of the named columns, as text, as xloader reads CSV files.
+
+    Rows without values are skipped. Only empty cells are missing, and bytes the file's encoding
+    cannot read are read as Windows-1252. A column without a name is skipped when it is empty
+    and refuses the file when it has values, as does a row with more cells than the header.
+    """
+    unnamed = [index for index in range(layout.width) if index not in layout.named]
+    to_skip = layout.header_row + 1
     with pd.read_csv(
         filepath,
-        sep=delimiter,
-        header=header_row,
+        sep=layout.delimiter,
+        header=None,
+        names=range(layout.width),
         index_col=False,
-        encoding=encoding,
-        encoding_errors="replace",
+        encoding=layout.encoding,
+        encoding_errors=_FALLBACK_ERRORS,
         dtype=str,
         keep_default_na=False,
         na_values=[""],
         low_memory=True,
-        chunksize=_CHUNK_ROWS,
+        chunksize=CHUNK_ROWS,
     ) as chunks:
-        for chunk in chunks:
-            for index, (_name, column) in enumerate(chunk.iloc[:, :column_count].items()):
-                if column.notna().any():
-                    found[index].add(_type(column.dropna()))
-    return [_most_general(types) for types in found]
+        try:
+            for chunk in chunks:
+                chunk = chunk.dropna(how="all")
+                skipped = min(to_skip, len(chunk))
+                chunk, to_skip = chunk.iloc[skipped:], to_skip - skipped
+                filled = [index for index in unnamed if chunk[index].notna().any()]
+                if filled:
+                    raise LoaderError("Column {} has values but no name in the header".format(filled[0] + 1))
+                yield chunk[layout.named]
+        except pd.errors.ParserError as e:
+            raise LoaderError("Could not read the CSV file: {}".format(e))
 
 
 def _type(values: pd.Series) -> str:

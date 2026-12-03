@@ -4,8 +4,11 @@ import pytest
 import io
 import os
 
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal
 
+import pandas as pd
+import sqlalchemy as sa
 from requests import Response
 
 from ckan.cli.cli import ckan
@@ -14,7 +17,8 @@ from ckan.tests import helpers, factories
 
 from unittest import mock
 
-from ckanext.xloader import db, jobs
+from ckanext.datastore.backend.postgres import get_read_engine
+from ckanext.xloader import column_types, db, jobs
 
 
 _TEST_FILE_CONTENT = "x, y\n1,2\n2,4\n3,6\n4,8\n5,10"
@@ -32,6 +36,39 @@ def get_response(download_url, headers):
     resp.raw = io.BytesIO(_TEST_FILE_CONTENT.encode())
     resp.headers = headers
     return resp
+
+
+def response_with(content):
+    """Mock jobs.get_response() method that returns this file content."""
+    def get_content_response(download_url, headers):
+        resp = Response()
+        resp.raw = io.BytesIO(content)
+        resp.headers = headers
+        return resp
+    return get_content_response
+
+
+def survey_dta(path, columns=("sex", "age", "born", "seen", "gdp")):
+    """A Stata file with labels, a partly labelled column, a date, a time and missing values."""
+    survey = pd.DataFrame({
+        "sex": pd.array([1, 2, None, 1], dtype="Int8"),
+        "age": pd.array([34, 99, 20, None], dtype="Int16"),
+        "born": [datetime(1990, 1, 2), datetime(1985, 5, 6), pd.NaT, datetime(2000, 1, 1)],
+        "seen": [datetime(2020, 1, 2, 8, 30), pd.NaT, datetime(2021, 1, 1), datetime(2022, 1, 1)],
+        "gdp": [1.5, None, 3.25, 4.0],
+    })
+    survey[list(columns)].to_stata(
+        path, write_index=False, version=118, convert_dates={"born": "td", "seen": "tc"},
+        value_labels={"sex": {1: "Male", 2: "Female"}, "age": {99: "Don't know"}},
+    )
+    return path.read_bytes()
+
+
+def stored_rows(resource_id, columns):
+    """The rows of a resource's table as the database holds them, in the order they were loaded."""
+    with get_read_engine().connect() as connection:
+        return [tuple(row) for row in connection.execute(sa.text('SELECT {} FROM "{}" ORDER BY _id'.format(
+            ", ".join('"{}"'.format(column) for column in columns), resource_id)))]
 
 
 def get_large_response(download_url, headers):
@@ -261,7 +298,7 @@ class TestXLoaderJobs(helpers.FunctionalRQTestBase):
 
     @needs_table_designer
     @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
-    def test_dta_creates_a_read_only_table_without_rows(self, cli, data, create_with_upload):
+    def test_dta_creates_a_read_only_table(self, cli, data, create_with_upload):
         with open(os.path.join(os.path.dirname(__file__), "samples", "stata_characteristics_118.dta"), "rb") as f:
             content = f.read()
         resource = create_with_upload(
@@ -269,24 +306,186 @@ class TestXLoaderJobs(helpers.FunctionalRQTestBase):
         )
         data["metadata"]["resource_id"] = resource["id"]
 
-        def get_dta_response(download_url, headers):
-            resp = Response()
-            resp.raw = io.BytesIO(content)
-            resp.headers = headers
-            return resp
-
         self.enqueue(jobs.xloader_data_into_datastore, [data])
-        with mock.patch("ckanext.xloader.jobs.get_response", get_dta_response):
-            stdout = cli.invoke(ckan, ["jobs", "worker", "--burst"]).output
-        assert "Created the table of the Stata file, without its rows" in stdout
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(content)):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
 
         resource = helpers.call_action("resource_show", id=resource["id"])
         assert resource["url_type"] == "tabledesigner-ro"
         assert resource["datastore_active"]
+        assert resource["datastore_contains_all_records_of_source_file"]
         assert resource["description"].startswith("Source: household survey")
         info = helpers.call_action("datastore_info", id=resource["id"])
         assert [(f["id"], f["type"]) for f in info["fields"]] == [("sex", "int8"), ("gdp", "numeric")]
-        assert info["meta"]["count"] == 0
+        assert info["meta"]["count"] == 2
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_dta_rows_load_with_labels_dates_and_empty_values(self, cli, data, create_with_upload, tmp_path):
+        content = survey_dta(tmp_path / "survey.dta")
+        resource = create_with_upload(
+            content, "survey.dta", url="http://data", package_id=factories.Dataset()["id"], format="DTA"
+        )
+        data["metadata"]["resource_id"] = resource["id"]
+
+        self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(content)):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        assert stored_rows(resource["id"], ["sex", "age", "born", "seen", "gdp"]) == [
+            ("Male", "34", date(1990, 1, 2), datetime(2020, 1, 2, 8, 30), Decimal("1.5")),
+            ("Female", "Don't know", date(1985, 5, 6), None, None),
+            (None, "20", None, datetime(2021, 1, 1), Decimal("3.25")),
+            ("Male", None, date(2000, 1, 1), datetime(2022, 1, 1), Decimal("4.0")),
+        ]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_dta_one_column_loads_its_empty_values(self, cli, data, create_with_upload, tmp_path):
+        path = tmp_path / "gdp.dta"
+        pd.DataFrame({"gdp": [1.5, None]}).to_stata(path, write_index=False, version=118)
+        content = path.read_bytes()
+        resource = create_with_upload(
+            content, "gdp.dta", url="http://data", package_id=factories.Dataset()["id"], format="DTA"
+        )
+        data["metadata"]["resource_id"] = resource["id"]
+
+        self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(content)):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        assert stored_rows(resource["id"], ["gdp"]) == [(Decimal("1.5"),), (None,)]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_unreadable_file_stays_an_upload(self, cli, data, create_with_upload):
+        content = b"not a Stata file"
+        resource = create_with_upload(
+            content, "broken.dta", url="http://data", package_id=factories.Dataset()["id"], format="DTA"
+        )
+        data["metadata"]["resource_id"] = resource["id"]
+
+        job = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(content)):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        assert db.get_job(job.id)["status"] == "error"
+        assert helpers.call_action("resource_show", id=resource["id"])["url_type"] == "upload"
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_refused_dta_rows_keep_the_resource_details(self, cli, data, create_with_upload, tmp_path):
+        first, second = tmp_path / "first.dta", tmp_path / "second.dta"
+        pd.DataFrame({"year": [2020]}).to_stata(first, write_index=False, version=118, data_label="Survey 2022")
+        pd.DataFrame({"year": ["unknown"]}).to_stata(second, write_index=False, version=118, data_label="Survey 2023")
+        resource = create_with_upload(
+            first.read_bytes(), "survey.dta", url="http://data", package_id=factories.Dataset()["id"], format="DTA"
+        )
+        data["metadata"]["resource_id"] = resource["id"]
+        self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(first.read_bytes())):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        job = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(second.read_bytes())):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        assert "Could not load rows 1 to 1" in db.get_job(job.id)["error"]["message"]
+        assert helpers.call_action("resource_show", id=resource["id"])["name"] == "Survey 2022"
+        assert stored_rows(resource["id"], ["year"]) == [(2020,)]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_dta_reupload_keeps_the_table_and_replaces_its_rows(self, cli, data, create_with_upload, tmp_path):
+        content = survey_dta(tmp_path / "survey.dta")
+        resource = create_with_upload(
+            content, "survey.dta", url="http://data", package_id=factories.Dataset()["id"], format="DTA"
+        )
+        data["metadata"]["resource_id"] = resource["id"]
+        self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(content)):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+        fields = [{"id": f["id"], "type": f["type"]} for f in helpers.call_action(
+            "datastore_info", id=resource["id"])["fields"]]
+        fields[0]["info"] = {"label": "Sex of the respondent"}
+        helpers.call_action("datastore_create", resource_id=resource["id"], force=True, fields=fields)
+
+        reordered = survey_dta(tmp_path / "reordered.dta", columns=("gdp", "seen", "born", "age", "sex"))
+        self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(reordered)):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        labels = {f["id"]: f.get("info", {}).get("label") for f in helpers.call_action(
+            "datastore_info", id=resource["id"])["fields"]}
+        assert labels["sex"] == "Sex of the respondent"
+        assert stored_rows(resource["id"], ["_id", "sex"]) == [(1, "Male"), (2, "Female"), (3, None), (4, "Male")]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_file_with_other_columns_is_refused(self, cli, data):
+        self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", get_response):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+        resource_id = data["metadata"]["resource_id"]
+
+        job = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(b"x,z\n7,8\n")):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        assert "Missing from the file: y. Not in the table: z." in db.get_job(job.id)["error"]["message"]
+        fields = helpers.call_action("datastore_info", id=resource_id)["fields"]
+        assert [f["id"] for f in fields] == ["x", "y"]
+        assert stored_rows(resource_id, ["x", "y"]) == [(1, 2), (2, 4), (3, 6), (4, 8), (5, 10)]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_refused_row_keeps_the_old_rows(self, cli, data):
+        self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", get_response):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+        resource_id = data["metadata"]["resource_id"]
+
+        job = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(b"x,y\n7,8\n9,ten\n")):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        assert "Could not load rows 1 to 2" in db.get_job(job.id)["error"]["message"]
+        assert stored_rows(resource_id, ["x", "y"]) == [(1, 2), (2, 4), (3, 6), (4, 8), (5, 10)]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckan.plugins", "xloader datastore tabledesigner")
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_row_breaking_a_table_designer_rule_is_refused_with_the_problem(self, cli, data):
+        from ckanext.tabledesigner.datastore import create_table
+
+        resource_id = data["metadata"]["resource_id"]
+        create_table(resource_id, [
+            {"id": "name", "type": "text", "tdtype": "text", "tdpkreq": ""},
+            {"id": "sex", "type": "text", "tdtype": "choice", "tdchoices": ["Female", "Male"], "tdpkreq": ""},
+        ])
+        helpers.call_action("datastore_upsert", resource_id=resource_id, method="insert", force=True,
+                            records=[{"name": "Ana", "sex": "Female"}])
+
+        job = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(b"name,sex\nBo,Male\nCy,Other\n")):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        assert 'Could not load rows 1 to 2: sex: Invalid choice: "Other"' in db.get_job(job.id)["error"]["message"]
+        assert stored_rows(resource_id, ["name", "sex"]) == [("Ana", "Female")]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_csv_rows_load_in_batches(self, cli, data, monkeypatch):
+        monkeypatch.setattr(column_types, "CHUNK_ROWS", 2)
+        job = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", get_response):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        messages = [log["message"] for log in db.get_job(job.id)["logs"]]
+        assert [m for m in messages if m.startswith("Loaded ") and m.endswith(" rows")] == [
+            "Loaded 1 rows", "Loaded 3 rows", "Loaded 5 rows"
+        ]
+        assert stored_rows(data["metadata"]["resource_id"], ["x", "y"]) == [(1, 2), (2, 4), (3, 6), (4, 8), (5, 10)]
 
     def test_xloader_ignore_hash(self, cli, data):
         self.enqueue(jobs.xloader_data_into_datastore, [data])

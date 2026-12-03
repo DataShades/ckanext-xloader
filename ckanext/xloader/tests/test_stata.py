@@ -1,6 +1,7 @@
 # encoding: utf-8
 
 import datetime
+import io
 import os
 import struct
 
@@ -43,10 +44,10 @@ def survey(tmp_path):
     return path
 
 
-def test_read_metadata(survey):
-    metadata = stata.read_metadata(survey)
+def test_dta_file_fields_and_details(survey):
+    dta = stata.DtaFile(survey)
 
-    assert metadata["fields"] == [
+    assert dta.fields() == [
         {"id": "country", "type": "text", "tdtype": "text", "info": {"label": "Country code"}},
         {
             "id": "sex",
@@ -61,9 +62,7 @@ def test_read_metadata(survey):
         {"id": "day", "type": "date", "tdtype": "date"},
         {"id": "moment", "type": "timestamp", "tdtype": "timestamp"},
     ]
-    assert metadata["name"] == "Household survey 2022"
-    assert metadata["data_timestamp"] == "2024-05-01T10:30:00"
-    assert metadata["description"] is None
+    assert dta.details == {"name": "Household survey 2022", "data_timestamp": "2024-05-01T10:30:00"}
 
 
 def test_left_aligned_date_formats(tmp_path):
@@ -71,7 +70,7 @@ def test_left_aligned_date_formats(tmp_path):
     formats = {"day": "%-td", "moment": "%-tc", "old_day": "%-d"}
     pyreadstat.write_dta(pd.DataFrame({name: [21000.0] for name in formats}), path, variable_format=formats)
 
-    types = [field["type"] for field in stata.read_metadata(path)["fields"]]
+    types = [field["type"] for field in stata.DtaFile(path).fields()]
 
     assert types == ["date", "timestamp", "date"]
 
@@ -96,7 +95,7 @@ def test_old_file_skips_records_that_are_not_characteristics(tmp_path):
 def test_description_has_notes_and_characteristics():
     path = os.path.join(SAMPLES, "stata_characteristics_118.dta")
 
-    assert stata.read_metadata(path)["description"] == (
+    assert stata.DtaFile(path).details["description"] == (
         "Source: household survey\n\n"
         "- _dta[source]: INE Peru\n"
         "- sex[note1]: Coded by enumerator\n"
@@ -109,7 +108,40 @@ def test_unreadable_characteristics_leave_the_notes(monkeypatch):
         raise struct.error("unpack requires a buffer of 4 bytes")
 
     monkeypatch.setattr(stata, "read_characteristics", unreadable)
-    metadata = stata.read_metadata(os.path.join(SAMPLES, "stata_characteristics_118.dta"))
+    dta = stata.DtaFile(os.path.join(SAMPLES, "stata_characteristics_118.dta"))
 
-    assert metadata["description"] == "Source: household survey"
-    assert [field["id"] for field in metadata["fields"]] == ["sex", "gdp"]
+    assert dta.details["description"] == "Source: household survey"
+    assert dta.columns == ["sex", "gdp"]
+
+
+def rows_as_csv(path, fields):
+    """The rows of a .dta file as they are sent to the database."""
+    text = io.StringIO()
+    for chunk in stata.DtaFile(path).rows(fields):
+        chunk.to_csv(text, header=False, index=False)
+    return text.getvalue()
+
+
+def test_whole_decimal_codes_are_written_as_whole_numbers(tmp_path):
+    path = str(tmp_path / "codes.dta")
+    pyreadstat.write_dta(
+        pd.DataFrame({"code": [34.0, None, 2.0], "share": [1.5, 2.0, None]}),
+        path,
+        variable_value_labels={"code": {2.0: "Two"}},
+    )
+    fields = [{"id": "code", "type": "text"}, {"id": "share", "type": "numeric"}]
+
+    assert rows_as_csv(path, fields) == "34,1.5\n,2.0\nTwo,\n"
+
+
+def test_dates_past_the_years_pandas_supports_are_read(tmp_path):
+    path = str(tmp_path / "far.dta")
+    last_day = (datetime.date(9999, 12, 31) - datetime.date(1960, 1, 1)).days
+    pyreadstat.write_dta(
+        pd.DataFrame({"day": [float(last_day)], "moment": [last_day * 86400000.0 + 86399000.0]}),
+        path,
+        variable_format={"day": "%td", "moment": "%tc"},
+    )
+    fields = [{"id": "day", "type": "date"}, {"id": "moment", "type": "timestamp"}]
+
+    assert rows_as_csv(path, fields) == "9999-12-31,9999-12-31 23:59:59\n"

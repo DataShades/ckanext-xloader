@@ -1,15 +1,17 @@
-"""Read the metadata of Stata .dta files: the table designer fields and the resource details."""
+"""Read Stata .dta files: the table designer fields and resource details of their metadata, and their rows."""
 
 from __future__ import annotations
 
 import logging
 import re
 import struct
-from typing import Any
+from typing import Any, Iterator
 
+import numpy as np
+import pandas as pd
 import pyreadstat
 
-from .column_types import TABLE_DESIGNER_TYPES
+from .column_types import CHUNK_ROWS, TABLE_DESIGNER_TYPES
 
 log = logging.getLogger(__name__)
 
@@ -19,33 +21,97 @@ _NOTE = re.compile(r"note\d+")
 _NEW_RELEASES = {117: 33, 118: 129, 119: 129}
 _OLD_RELEASES = {113: 12, 114: 49, 115: 49}
 _OLD_HEADER_SIZE = 109
+_EPOCH = np.datetime64("1960-01-01T00:00:00", "ms")
+_EXACT_INTEGERS = 2**53
 
 
-def read_metadata(filepath: str) -> dict[str, Any]:
-    """Read the fields, name, timestamp and description of a .dta file without its rows."""
-    _rows, meta = pyreadstat.read_dta(filepath, metadataonly=True)
-    labels = dict(zip(meta.column_names, meta.column_labels))
-    fields = [
-        _field(
-            name,
-            labels.get(name),
-            meta.readstat_variable_types[name],
-            meta.original_variable_types.get(name) or "",
-            meta.variable_value_labels.get(name),
-        )
-        for name in meta.column_names
-    ]
+class DtaFile:
+    """A .dta file loaded into a read-only table: its column names, the fields of a new table,
+    the resource details of its metadata, and its rows."""
+
+    def __init__(self, filepath: str) -> None:
+        self.filepath = filepath
+        _rows, self._meta = pyreadstat.read_dta(filepath, metadataonly=True)
+        self.columns = list(self._meta.column_names)
+        self.details = _details(filepath, self._meta)
+
+    def fields(self) -> list[dict[str, Any]]:
+        labels = dict(zip(self.columns, self._meta.column_labels))
+        return [
+            _field(
+                name,
+                labels.get(name),
+                self._meta.readstat_variable_types[name],
+                self._meta.original_variable_types.get(name) or "",
+                self._meta.variable_value_labels.get(name),
+            )
+            for name in self.columns
+        ]
+
+    def rows(self, fields: list[dict[str, Any]]) -> Iterator[pd.DataFrame]:
+        """The rows in chunks, as the table of these fields stores them.
+
+        Codes become their label in text columns, such as Choice ones, and stay as they are where they have none.
+        Stata days and milliseconds become dates and times, whole numbers lose their decimals,
+        and Stata missing values become empty.
+        """
+        text_columns = {field["id"] for field in fields if field["type"] == "text"}
+        meta = self._meta
+        with pd.read_stata(
+            self.filepath, chunksize=CHUNK_ROWS, convert_dates=False, convert_categoricals=False
+        ) as reader:
+            for chunk in reader:
+                # pandas reads the long texts (strL) again for every chunk until it has read the value labels
+                reader.value_labels()
+                for name in chunk.columns:
+                    datastore_type = _datastore_type(
+                        meta.readstat_variable_types[name], meta.original_variable_types.get(name) or ""
+                    )
+                    labels = meta.variable_value_labels.get(name) if name in text_columns else None
+                    chunk[name] = _values(chunk[name], datastore_type, labels)
+                yield chunk
+
+
+def _details(filepath: str, meta: Any) -> dict[str, str]:
     try:
         characteristics = read_characteristics(filepath)
     except (struct.error, ValueError) as e:
         log.warning("Skipped the characteristics of the Stata file, which could not be read: %s", e)
         characteristics = []
-    return {
-        "fields": fields,
-        "name": meta.file_label or None,
+    details = {
+        "name": meta.file_label,
         "data_timestamp": meta.modification_time.isoformat() if meta.modification_time else None,
-        "description": _description(meta.notes, characteristics) or None,
+        "description": _description(meta.notes, characteristics),
     }
+    return {key: value for key, value in details.items() if value}
+
+
+def _values(column: pd.Series, datastore_type: str, labels: dict[Any, str] | None) -> pd.Series:
+    if datastore_type == "date":
+        return _stata_times(column, "D")
+    if datastore_type == "timestamp":
+        return _stata_times(column, "ms")
+    column = _whole_numbers(column)
+    if labels:
+        return column.astype(object).map(lambda value: labels.get(value, value), na_action="ignore")
+    return column
+
+
+def _stata_times(column: pd.Series, unit: str) -> pd.Series:
+    """Stata days or milliseconds since 1960 as times, also past the years that pandas supports in nanoseconds."""
+    values = column.to_numpy(dtype="float64", na_value=np.nan)
+    times = _EPOCH + np.nan_to_num(values).astype("int64").astype(f"timedelta64[{unit}]")
+    return pd.Series(np.where(np.isnan(values), np.datetime64("NaT"), times), index=column.index)
+
+
+def _whole_numbers(column: pd.Series) -> pd.Series:
+    """Decimal numbers that are all whole as integers, as Stata integers with missing values are read as decimals."""
+    if column.dtype.kind != "f":
+        return column
+    values = column.dropna()
+    if ((values % 1 == 0) & (values.abs() < _EXACT_INTEGERS)).all():
+        return column.astype("Int64")
+    return column
 
 
 def _field(
