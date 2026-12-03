@@ -20,6 +20,11 @@ from ckanext.xloader import db, jobs
 _TEST_FILE_CONTENT = "x, y\n1,2\n2,4\n3,6\n4,8\n5,10"
 _TEST_LARGE_FILE_CONTENT = "\n1,2\n2,4\n3,6\n4,8\n5,10"
 
+needs_table_designer = pytest.mark.skipif(
+    not toolkit.check_ckan_version(min_version="2.11"),
+    reason="read-only tables need Table Designer (CKAN 2.11+)",
+)
+
 
 def get_response(download_url, headers):
     """Mock jobs.get_response() method."""
@@ -172,6 +177,7 @@ class TestXLoaderJobs(helpers.FunctionalRQTestBase):
         resource = helpers.call_action("resource_show", id=data["metadata"]["resource_id"])
         assert resource["datastore_contains_all_records_of_source_file"]
 
+    @needs_table_designer
     @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
     def test_uploaded_csv_becomes_read_only_with_its_column_types(self, cli, data):
         self.enqueue(jobs.xloader_data_into_datastore, [data])
@@ -184,6 +190,7 @@ class TestXLoaderJobs(helpers.FunctionalRQTestBase):
         assert [(f["id"], f["type"]) for f in info["fields"]] == [("x", "int8"), ("y", "int8")]
         assert info["meta"]["count"] == 5
 
+    @needs_table_designer
     @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
     def test_reloading_a_read_only_file_sends_the_api_token(self, cli, data):
         tokens = []
@@ -201,6 +208,7 @@ class TestXLoaderJobs(helpers.FunctionalRQTestBase):
         assert resource["url_type"] == "tabledesigner-ro"
         assert tokens == [data["api_key"], data["api_key"]]
 
+    @needs_table_designer
     @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
     def test_read_only_file_on_another_site_gets_no_api_token(self, cli, data):
         resource = factories.Resource(
@@ -220,6 +228,7 @@ class TestXLoaderJobs(helpers.FunctionalRQTestBase):
 
         assert tokens == [None]
 
+    @needs_table_designer
     @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
     def test_identical_reupload_becomes_read_only_again(self, cli, data):
         self.enqueue(jobs.xloader_data_into_datastore, [data])
@@ -235,6 +244,7 @@ class TestXLoaderJobs(helpers.FunctionalRQTestBase):
 
         assert helpers.call_action("resource_show", id=resource_id)["url_type"] == "tabledesigner-ro"
 
+    @needs_table_designer
     @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
     def test_linked_csv_keeps_its_url_type(self, cli, data):
         resource = factories.Resource(url="http://example.com/multiplication.csv", format="CSV")
@@ -249,6 +259,7 @@ class TestXLoaderJobs(helpers.FunctionalRQTestBase):
         assert resource["url_type"] is None
         assert resource["datastore_active"]
 
+    @needs_table_designer
     @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
     def test_dta_creates_a_read_only_table_without_rows(self, cli, data, create_with_upload):
         with open(os.path.join(os.path.dirname(__file__), "samples", "stata_characteristics_118.dta"), "rb") as f:
