@@ -20,6 +20,11 @@ from ckanext.xloader import db, jobs
 _TEST_FILE_CONTENT = "x, y\n1,2\n2,4\n3,6\n4,8\n5,10"
 _TEST_LARGE_FILE_CONTENT = "\n1,2\n2,4\n3,6\n4,8\n5,10"
 
+needs_table_designer = pytest.mark.skipif(
+    not toolkit.check_ckan_version(min_version="2.11"),
+    reason="read-only tables need Table Designer (CKAN 2.11+)",
+)
+
 
 def get_response(download_url, headers):
     """Mock jobs.get_response() method."""
@@ -171,6 +176,117 @@ class TestXLoaderJobs(helpers.FunctionalRQTestBase):
 
         resource = helpers.call_action("resource_show", id=data["metadata"]["resource_id"])
         assert resource["datastore_contains_all_records_of_source_file"]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_uploaded_csv_becomes_read_only_with_its_column_types(self, cli, data):
+        self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", get_response):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        resource = helpers.call_action("resource_show", id=data["metadata"]["resource_id"])
+        assert resource["url_type"] == "tabledesigner-ro"
+        info = helpers.call_action("datastore_info", id=resource["id"])
+        assert [(f["id"], f["type"]) for f in info["fields"]] == [("x", "int8"), ("y", "int8")]
+        assert info["meta"]["count"] == 5
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_reloading_a_read_only_file_sends_the_api_token(self, cli, data):
+        tokens = []
+
+        def recording_response(download_url, headers):
+            tokens.append(headers.get(toolkit.config["apitoken_header_name"]))
+            return get_response(download_url, headers)
+
+        for _ in range(2):
+            self.enqueue(jobs.xloader_data_into_datastore, [data])
+            with mock.patch("ckanext.xloader.jobs.get_response", recording_response):
+                cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        resource = helpers.call_action("resource_show", id=data["metadata"]["resource_id"])
+        assert resource["url_type"] == "tabledesigner-ro"
+        assert tokens == [data["api_key"], data["api_key"]]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_read_only_file_on_another_site_gets_no_api_token(self, cli, data):
+        resource = factories.Resource(
+            url="http://example.com/multiplication.csv", url_type="tabledesigner-ro", format="CSV"
+        )
+        data["metadata"]["resource_id"] = resource["id"]
+        data["metadata"]["original_url"] = resource["url"]
+        tokens = []
+
+        def recording_response(download_url, headers):
+            tokens.append(headers.get(toolkit.config["apitoken_header_name"]))
+            return get_response(download_url, headers)
+
+        self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", recording_response):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        assert tokens == [None]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_identical_reupload_becomes_read_only_again(self, cli, data):
+        self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", get_response):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+        resource_id = data["metadata"]["resource_id"]
+        helpers.call_action("resource_patch", id=resource_id, url_type="upload")
+
+        data["metadata"]["ignore_hash"] = False
+        self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", get_response):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        assert helpers.call_action("resource_show", id=resource_id)["url_type"] == "tabledesigner-ro"
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_linked_csv_keeps_its_url_type(self, cli, data):
+        resource = factories.Resource(url="http://example.com/multiplication.csv", format="CSV")
+        data["metadata"]["resource_id"] = resource["id"]
+        data["metadata"]["original_url"] = resource["url"]
+
+        self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", get_response):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        resource = helpers.call_action("resource_show", id=resource["id"])
+        assert resource["url_type"] is None
+        assert resource["datastore_active"]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_dta_creates_a_read_only_table_without_rows(self, cli, data, create_with_upload):
+        with open(os.path.join(os.path.dirname(__file__), "samples", "stata_characteristics_118.dta"), "rb") as f:
+            content = f.read()
+        resource = create_with_upload(
+            content, "survey.dta", url="http://data", package_id=factories.Dataset()["id"], format="DTA"
+        )
+        data["metadata"]["resource_id"] = resource["id"]
+
+        def get_dta_response(download_url, headers):
+            resp = Response()
+            resp.raw = io.BytesIO(content)
+            resp.headers = headers
+            return resp
+
+        self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", get_dta_response):
+            stdout = cli.invoke(ckan, ["jobs", "worker", "--burst"]).output
+        assert "Created the table of the Stata file, without its rows" in stdout
+
+        resource = helpers.call_action("resource_show", id=resource["id"])
+        assert resource["url_type"] == "tabledesigner-ro"
+        assert resource["datastore_active"]
+        assert resource["description"].startswith("Source: household survey")
+        info = helpers.call_action("datastore_info", id=resource["id"])
+        assert [(f["id"], f["type"]) for f in info["fields"]] == [("sex", "int8"), ("gdp", "numeric")]
+        assert info["meta"]["count"] == 0
 
     def test_xloader_ignore_hash(self, cli, data):
         self.enqueue(jobs.xloader_data_into_datastore, [data])

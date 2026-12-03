@@ -19,6 +19,8 @@ from .job_exceptions import JobError
 log = logging.getLogger(__name__)
 
 
+READ_ONLY_URL_TYPE = "tabledesigner-ro"
+
 # resource.formats accepted by ckanext-xloader. Must be lowercase here.
 DEFAULT_FORMATS = [
     "csv",
@@ -44,10 +46,15 @@ class XLoaderFormats(object):
                 # use config value. preserves empty list as well.
                 cls._formats = cls._formats.lower().split()
             else:
-                cls._formats = DEFAULT_FORMATS
+                cls._formats = DEFAULT_FORMATS + (["dta"] if uploads_as_read_only_tables() else [])
         if not format_:
             return False
         return format_.lower() in cls._formats
+
+
+def uploads_as_read_only_tables():
+    """Whether uploaded CSV and Stata .dta files become read-only table designer tables."""
+    return tk.asbool(tk.config.get("ckanext.xloader.uploads_as_read_only_tables"))
 
 
 def requires_successful_validation_report():

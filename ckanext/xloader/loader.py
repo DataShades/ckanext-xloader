@@ -18,10 +18,11 @@ import sqlalchemy as sa
 
 import ckan.plugins as p
 
+from .column_types import add_table_designer_types, read_csv_types
 from .interfaces import IXloader
 from .job_exceptions import FileCouldNotBeLoadedError, LoaderError
 from .parser import CSV_SAMPLE_LINES, TypeConverter
-from .utils import cleanup_temp_file, datastore_resource_exists, headers_guess, type_guess
+from .utils import cleanup_temp_file, datastore_resource_exists, headers_guess, uploads_as_read_only_tables, type_guess
 
 
 def _notify_datastore_before_update(resource_id, existing_fields, new_headers):
@@ -315,12 +316,15 @@ def _read_existing_fields(resource_id):
         return (False, None, None, None)
 
 
-def load_csv(csv_filepath, resource_id, mimetype='text/csv', allow_type_guessing=False, logger=None):
+def load_csv(csv_filepath, resource_id, mimetype='text/csv', allow_type_guessing=False, logger=None,
+             read_types=False):
     '''Loads a CSV into DataStore. Does not create the indexes.
 
     allow_type_guessing: Whether to fall back to Tabulator type-guessing
     in the event that the resource already existed but its structure has
     changed.
+    read_types: Whether to read the column types of the CSV file with pandas
+    instead of loading every column as text.
     '''
 
     file_format, decoding_result, header_offset, headers, stream = _read_metadata(csv_filepath, mimetype, logger)
@@ -347,15 +351,24 @@ def load_csv(csv_filepath, resource_id, mimetype='text/csv', allow_type_guessing
     # TODO worry about csv header name problems
     # e.g. duplicate names
 
+    column_types = {}
+    if read_types:
+        logger.info('Reading the column types of the CSV file')
+        try:
+            column_types = dict(zip(headers, read_csv_types(
+                csv_filepath, stream.encoding, delimiter, header_offset, len(headers))))
+        except (ValueError, LookupError) as e:
+            raise LoaderError('Could not read the column types of the CSV file: {}'.format(e))
+
     # get column info from existing table
     existing, existing_info, existing_fields, existing_fields_by_headers = _read_existing_fields(resource_id)
     if existing:
         # Column types are either set (overridden) in the Data Dictionary page
-        # or default to text type (which is robust)
+        # or read from the CSV file, else default to text type (which is robust)
         fields = [
             {'id': header_name,
              'type': existing_info.get(header_name, {})
-                .get('type_override') or 'text',
+                .get('type_override') or column_types.get(header_name, 'text'),
              }
             for header_name in headers]
 
@@ -391,13 +404,13 @@ def load_csv(csv_filepath, resource_id, mimetype='text/csv', allow_type_guessing
             )
             # if file structure has changed,
             # and it wasn't just from a Data Dictionary override,
-            # then we need to re-guess types
-            if allow_type_guessing and fields_match == FieldMatch.MISMATCH:
+            # then we need to re-guess types, unless pandas read them
+            if allow_type_guessing and not read_types and fields_match == FieldMatch.MISMATCH:
                 raise LoaderError("File structure has changed, reverting to Tabulator")
     else:
         fields = [
             {'id': header_name,
-             'type': 'text',
+             'type': column_types.get(header_name, 'text'),
              'strip_extra_white': True}
             for header_name in headers]
         _notify_datastore_before_update(
@@ -406,6 +419,8 @@ def load_csv(csv_filepath, resource_id, mimetype='text/csv', allow_type_guessing
             new_headers=fields,
         )
 
+    if uploads_as_read_only_tables():
+        add_table_designer_types(fields)
     logger.info('Fields: %s', fields)
 
     def _make_whitespace_stripping_iter(super_iter):
@@ -615,6 +630,8 @@ def load_table(table_filepath, resource_id, mimetype='text/csv', logger=None):
 
         # preserve any types that we have sniffed unless told otherwise
         _save_type_overrides(headers_dicts)
+        if uploads_as_read_only_tables():
+            add_table_designer_types(headers_dicts)
 
         logger.info('Determined headers and types: %s', headers_dicts)
 
@@ -724,6 +741,22 @@ def send_resource_to_datastore(resource_id, headers, records):
         p.toolkit.get_action('datastore_create')(context, request)
     except p.toolkit.ValidationError as e:
         raise LoaderError('Validation error writing rows to db: {}'
+                          .format(str(e)))
+
+
+def create_empty_table(resource_id, fields, logger):
+    '''Creates an empty DataStore table with these fields, in place of any existing one.'''
+    delete_datastore_resource(resource_id)
+    logger.info('Fields: %s', fields)
+
+    from ckan import model
+    user = p.toolkit.get_action("get_site_user")({"ignore_auth": True}, {})
+    context = {'model': model, 'ignore_auth': True, "user": user["name"]}
+    try:
+        p.toolkit.get_action('datastore_create')(
+            context, {'resource_id': resource_id, 'fields': fields, 'force': True})
+    except p.toolkit.ValidationError as e:
+        raise LoaderError('Validation error when creating the database table: {}'
                           .format(str(e)))
 
 
