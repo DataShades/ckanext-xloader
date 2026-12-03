@@ -3,6 +3,7 @@ from __future__ import absolute_import
 
 import datetime
 from enum import Enum
+import io
 import itertools
 from six import text_type as str, binary_type
 import os
@@ -10,6 +11,7 @@ import tempfile
 from decimal import Decimal
 
 import psycopg2
+from psycopg2.errors import RaiseException
 from chardet.universaldetector import UniversalDetector
 from six.moves import zip
 from tabulator import config as tabulator_config, EncodingError, Stream, TabulatorException
@@ -18,7 +20,7 @@ import sqlalchemy as sa
 
 import ckan.plugins as p
 
-from .column_types import add_table_designer_types, read_csv_types
+from .column_types import CsvLayout, add_table_designer_types, read_csv_rows, read_csv_types
 from .interfaces import IXloader
 from .job_exceptions import FileCouldNotBeLoadedError, LoaderError
 from .parser import CSV_SAMPLE_LINES, TypeConverter
@@ -297,6 +299,44 @@ def _read_metadata(table_filepath, mimetype, logger):
     )
 
 
+def _column_names(headers):
+    '''The headers without blank ones, stripped and cut to the maximum column name length.'''
+    return [
+        header.strip()[:MAX_COLUMN_LENGTH].strip()
+        for header in headers
+        if header and header.strip()
+    ]
+
+
+def _csv_layout(headers, header_offset, stream):
+    '''How pandas reads the CSV file of these headers.'''
+    return CsvLayout(
+        stream.encoding, stream.dialect.get('delimiter') or ',', header_offset, len(headers),
+        [index for index, header in enumerate(headers) if header and header.strip()])
+
+
+class CsvFile:
+    '''A CSV file loaded into a read-only table: its column names, the fields of a new table, and its rows.'''
+
+    def __init__(self, filepath, mimetype, logger):
+        _file_format, _decoding_result, header_offset, headers, stream = _read_metadata(filepath, mimetype, logger)
+        self.filepath = filepath
+        self.columns = _column_names(headers)
+        self.layout = _csv_layout(headers, header_offset, stream)
+        self.details = {}
+
+    def fields(self):
+        fields = [
+            {'id': column, 'type': column_type}
+            for column, column_type in zip(self.columns, read_csv_types(self.filepath, self.layout))]
+        add_table_designer_types(fields)
+        return fields
+
+    def rows(self, fields):
+        strip = [field['id'] for field in fields if field.get('strip_extra_white', True)]
+        return read_csv_rows(self.filepath, self.layout, self.columns, strip)
+
+
 def _read_existing_fields(resource_id):
     # get column info from existing table
     existing = datastore_resource_exists(resource_id)
@@ -340,13 +380,8 @@ def load_csv(csv_filepath, resource_id, mimetype='text/csv', allow_type_guessing
         logger.warning('Could not determine delimiter from file, use default ","')
         delimiter = ','
 
-    # Strip leading and trailing whitespace, then truncate to maximum length,
-    # then strip again in case the truncation exposed a space.
-    headers = [
-        header.strip()[:MAX_COLUMN_LENGTH].strip()
-        for header in headers
-        if header and header.strip()
-    ]
+    layout = _csv_layout(headers, header_offset, stream)
+    headers = _column_names(headers)
 
     # TODO worry about csv header name problems
     # e.g. duplicate names
@@ -355,8 +390,7 @@ def load_csv(csv_filepath, resource_id, mimetype='text/csv', allow_type_guessing
     if read_types:
         logger.info('Reading the column types of the CSV file')
         try:
-            column_types = dict(zip(headers, read_csv_types(
-                csv_filepath, stream.encoding, delimiter, header_offset, len(headers))))
+            column_types = dict(zip(headers, read_csv_types(csv_filepath, layout)))
         except (ValueError, LookupError) as e:
             raise LoaderError('Could not read the column types of the CSV file: {}'.format(e))
 
@@ -577,13 +611,7 @@ def load_table(table_filepath, resource_id, mimetype='text/csv', logger=None):
         for h in headers:
             fields.append({'strip_extra_white': True})
 
-    # Strip leading and trailing whitespace, then truncate to maximum length,
-    # then strip again in case the truncation exposed a space.
-    headers = [
-        header.strip()[:MAX_COLUMN_LENGTH].strip()
-        for header in headers
-        if header and header.strip()
-    ]
+    headers = _column_names(headers)
     header_count = len(headers)
     type_converter = TypeConverter(types=types, fields=fields)
 
@@ -758,6 +786,45 @@ def create_empty_table(resource_id, fields, logger):
     except p.toolkit.ValidationError as e:
         raise LoaderError('Validation error when creating the database table: {}'
                           .format(str(e)))
+
+
+def replace_rows(resource_id, chunks, logger):
+    '''Replaces the rows of a table with those of the pandas chunks, in one transaction.
+
+    Readers see the old rows until the load ends. A row that the column types or the
+    table designer rules refuse stops the load, and the old rows stay.
+    '''
+    table = identifier(resource_id)
+    engine = get_write_engine()
+    with engine.begin() as connection:
+        connection.execute(sa.text('DELETE FROM {}'.format(identifier(resource_id, True))))
+        sequence = connection.execute(
+            sa.text("SELECT pg_get_serial_sequence(:table, '_id')"), {'table': table}).scalar()
+        connection.execute(sa.text('ALTER SEQUENCE {} RESTART'.format(sequence)))
+        loaded = 0
+        with connection.connection.cursor() as cursor:
+            for chunk in chunks:
+                rows = io.StringIO()
+                chunk.to_csv(rows, header=False, index=False)
+                rows.seek(0)
+                columns = ', '.join(identifier(column) for column in chunk.columns)
+                try:
+                    cursor.copy_expert('COPY {} ({}) FROM STDIN WITH (FORMAT csv, FORCE_NULL ({}))'.format(
+                        table, columns, columns), rows)
+                except (psycopg2.DataError, psycopg2.IntegrityError, RaiseException) as e:
+                    raise LoaderError('Could not load rows {} to {}: {}'.format(
+                        loaded + 1, loaded + len(chunk), _copy_error(e)))
+                loaded += len(chunk)
+                logger.info('Loaded %s rows', loaded)
+
+
+def _copy_error(error):
+    '''The error of a COPY, with each broken table designer rule as "column: problem".'''
+    message = error.diag.message_primary or ''
+    if not message.startswith('TAB-DELIMITED\t'):
+        return str(error)
+    parts = iter(message.split('\t')[1:])
+    return '; '.join('{}: {}'.format(column, problem) for column, problem in zip(parts, parts))
 
 
 def delete_datastore_resource(resource_id):
