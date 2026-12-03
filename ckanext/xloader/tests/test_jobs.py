@@ -462,7 +462,7 @@ class TestXLoaderJobs(helpers.FunctionalRQTestBase):
         create_table(resource_id, [
             {"id": "name", "type": "text", "tdtype": "text", "tdpkreq": ""},
             {"id": "sex", "type": "text", "tdtype": "choice", "tdchoices": ["Female", "Male"], "tdpkreq": ""},
-        ])
+        ], {"ignore_auth": True})
         helpers.call_action("datastore_upsert", resource_id=resource_id, method="insert", force=True,
                             records=[{"name": "Ana", "sex": "Female"}])
 
