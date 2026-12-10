@@ -10,6 +10,7 @@ import datetime
 import os
 import traceback
 import sys
+from collections import Counter
 
 from psycopg2 import errors
 from six.moves.urllib.parse import urlsplit
@@ -18,10 +19,13 @@ from rq import get_current_job
 from rq.timeouts import JobTimeoutException
 import sqlalchemy as sa
 
+from ckan import model
 from ckan.lib.jobs import DEFAULT_QUEUE_NAME
+from ckan.plugins import PluginImplementations
 from ckan.plugins.toolkit import get_action, asbool, enqueue_job, ObjectNotFound, config, h
 
 from . import db, loader, stata
+from .interfaces import IXloader
 from .job_exceptions import JobError, HTTPError, DataTooBigError, FileCouldNotBeLoadedError, LoaderError, XLoaderTimeoutError
 from .utils import (
     READ_ONLY_URL_TYPE, cleanup_temp_file, datastore_resource_exists, set_resource_metadata, modify_input_url,
@@ -280,11 +284,9 @@ def xloader_data_into_datastore_(input, job_dict, logger):
         logger.info('File hash: %s', file_hash)
         resource['hash'] = file_hash
 
-        if read_only_table and file_format == 'dta':
-            _load_dta_schema(tmp_file.name, resource, logger)
+        if read_only_table and (file_format == 'dta' or resource.get('url_type') in ('upload', READ_ONLY_URL_TYPE)):
+            _load_read_only_table(tmp_file.name, file_format, resource, data, logger)
             return
-        if read_only:
-            update_resource(dict(read_only, id=resource['id']), patch_only=True)
 
         def direct_load(allow_type_guessing=False):
             fields = loader.load_csv(
@@ -377,17 +379,83 @@ def _read_only(resource):
     return {'url_type': READ_ONLY_URL_TYPE} if resource.get('url_type') == 'upload' else {}
 
 
-def _load_dta_schema(filepath, resource, logger):
-    '''Creates the table of a Stata .dta file without its rows and fills the resource details from it.'''
-    logger.info('Reading the Stata file metadata')
-    metadata = stata.read_metadata(filepath)
-    details = {key: metadata[key] for key in ('name', 'description', 'data_timestamp') if metadata[key]}
-    details.update(_read_only(resource))
-    if details:
-        update_resource(dict(details, id=resource['id']), patch_only=True)
-    loader.create_empty_table(resource['id'], metadata['fields'], logger)
-    update_resource(resource={'id': resource['id'], 'hash': resource['hash']}, patch_only=True)
-    logger.info('Created the table of the Stata file, without its rows')
+def _load_read_only_table(filepath, file_format, resource, data, logger):
+    '''Loads the rows of a CSV or .dta file into its table, made from the file when there is none.
+
+    An existing table keeps its columns and table designer settings,
+    and a file whose columns differ from them is refused.
+    The resource's data timestamp becomes the loaded file's, or none.
+    '''
+    if file_format == 'dta':
+        source = stata.DtaFile(filepath)
+    else:
+        source = loader.CsvFile(filepath, resource.get('format'), logger)
+    read_only = _read_only(resource)
+    if read_only:
+        update_resource(dict(read_only, id=resource['id']), patch_only=True)
+
+    fields = _table_fields(resource['id'])
+    existing = fields is not None
+    try:
+        _check_columns(fields, source.columns)
+        if not existing:
+            fields = source.fields()
+            loader.create_empty_table(resource['id'], fields, logger)
+        loader.replace_rows(resource['id'], source.rows(fields), logger)
+    except JobError:
+        if read_only and existing:
+            _notify_refused_upload(resource)
+        raise
+
+    loader.calculate_record_count(resource_id=resource['id'], logger=logger)
+    cleared = {'data_timestamp': None} if resource.get('data_timestamp') else {}
+    update_resource(dict(
+        cleared,
+        **source.details,
+        id=resource['id'],
+        hash=resource['hash'],
+        datastore_active=True,
+        datastore_contains_all_records_of_source_file=data.get('datastore_contains_all_records_of_source_file', True),
+    ), patch_only=True)
+    logger.info('Loaded the file into its read-only table')
+
+
+def _table_fields(resource_id):
+    '''The fields of a resource's table, or None when it has none.'''
+    try:
+        info = get_action('datastore_info')({'ignore_auth': True}, {'id': resource_id})
+    except ObjectNotFound:
+        return None
+    return [field for field in info['fields'] if not field['id'].startswith('_')]
+
+
+def _check_columns(fields, columns):
+    '''Refuses a file that repeats a column or whose columns differ from its table's, naming them.'''
+    repeated = [column for column, count in Counter(columns).items() if count > 1]
+    if repeated:
+        raise JobError("The file repeats columns: {}.".format(', '.join(repeated)))
+    if fields is None:
+        return
+    table_columns = [field['id'] for field in fields]
+    missing = [column for column in table_columns if column not in columns]
+    extra = [column for column in columns if column not in table_columns]
+    if missing or extra:
+        raise JobError(
+            "The file's columns don't match its table. Missing from the file: {}. Not in the table: {}.".format(
+                ', '.join(missing) or 'none', ', '.join(extra) or 'none'))
+
+
+def _notify_refused_upload(resource):
+    '''Tells the IXloader plugins that a table refused a newly attached file: an upload whose resource was not read-only yet.
+
+    An error of a plugin is only logged, so that the refusal stays the job's error.
+    '''
+    for plugin in PluginImplementations(IXloader):
+        try:
+            plugin.after_refused_upload(resource)
+        except Exception:
+            model.Session.rollback()
+            log.exception('%s could not handle the refused file of resource %s', plugin.name, resource['id'])
 
 
 def _sends_api_token(resource):
