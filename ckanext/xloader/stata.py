@@ -36,7 +36,9 @@ class DtaFile:
         self.details = _details(filepath, self._meta)
 
     def fields(self) -> list[dict[str, Any]]:
+        """The fields of a new table: Choice where every value has a label, else the Stata type with the labels as notes."""
         labels = dict(zip(self.columns, self._meta.column_labels))
+        partly_labelled = self._partly_labelled()
         return [
             _field(
                 name,
@@ -44,6 +46,7 @@ class DtaFile:
                 self._meta.readstat_variable_types[name],
                 self._meta.original_variable_types.get(name) or "",
                 self._meta.variable_value_labels.get(name),
+                name not in partly_labelled,
             )
             for name in self.columns
         ]
@@ -57,18 +60,34 @@ class DtaFile:
         """
         text_columns = {field["id"] for field in fields if field["type"] == "text"}
         meta = self._meta
+        for chunk in self._chunks():
+            for name in chunk.columns:
+                datastore_type = _datastore_type(
+                    meta.readstat_variable_types[name], meta.original_variable_types.get(name) or ""
+                )
+                labels = meta.variable_value_labels.get(name) if name in text_columns else None
+                chunk[name] = _values(chunk[name], datastore_type, labels)
+            yield chunk
+
+    def _partly_labelled(self) -> set[str]:
+        """The columns with value labels that have values without one."""
+        value_labels = self._meta.variable_value_labels
+        partly_labelled: set[str] = set()
+        if not value_labels:
+            return partly_labelled
+        for chunk in self._chunks(list(value_labels)):
+            for name, labels in value_labels.items():
+                if not chunk[name].dropna().isin(list(labels)).all():
+                    partly_labelled.add(name)
+        return partly_labelled
+
+    def _chunks(self, columns: list[str] | None = None) -> Iterator[pd.DataFrame]:
         with pd.read_stata(
-            self.filepath, chunksize=CHUNK_ROWS, convert_dates=False, convert_categoricals=False
+            self.filepath, chunksize=CHUNK_ROWS, columns=columns, convert_dates=False, convert_categoricals=False
         ) as reader:
             for chunk in reader:
                 # pandas reads the long texts (strL) again for every chunk until it has read the value labels
                 reader.value_labels()
-                for name in chunk.columns:
-                    datastore_type = _datastore_type(
-                        meta.readstat_variable_types[name], meta.original_variable_types.get(name) or ""
-                    )
-                    labels = meta.variable_value_labels.get(name) if name in text_columns else None
-                    chunk[name] = _values(chunk[name], datastore_type, labels)
                 yield chunk
 
 
@@ -87,14 +106,13 @@ def _details(filepath: str, meta: Any) -> dict[str, str]:
 
 
 def _values(column: pd.Series, datastore_type: str, labels: dict[Any, str] | None) -> pd.Series:
+    if labels:
+        return _whole_numbers(column).astype(object).map(lambda value: labels.get(value, value), na_action="ignore")
     if datastore_type == "date":
         return _stata_times(column, "D")
     if datastore_type == "timestamp":
         return _stata_times(column, "ms")
-    column = _whole_numbers(column)
-    if labels:
-        return column.astype(object).map(lambda value: labels.get(value, value), na_action="ignore")
-    return column
+    return _whole_numbers(column)
 
 
 def _stata_times(column: pd.Series, unit: str) -> pd.Series:
@@ -115,16 +133,29 @@ def _whole_numbers(column: pd.Series) -> pd.Series:
 
 
 def _field(
-    name: str, label: str | None, storage_type: str, display_format: str, value_labels: dict[Any, str] | None
+    name: str,
+    label: str | None,
+    storage_type: str,
+    display_format: str,
+    value_labels: dict[Any, str] | None,
+    fully_labelled: bool,
 ) -> dict[str, Any]:
-    if value_labels:
+    info = {"label": label} if label else {}
+    if value_labels and fully_labelled:
         field = {"id": name, "type": "text", "tdtype": "choice", "tdchoices": list(dict.fromkeys(value_labels.values()))}
     else:
         datastore_type = _datastore_type(storage_type, display_format)
         field = {"id": name, "type": datastore_type, "tdtype": TABLE_DESIGNER_TYPES[datastore_type]}
-    if label:
-        field["info"] = {"label": label}
+        if value_labels:
+            info["notes"] = "; ".join(f"{_label_code(code)} = {text}" for code, text in value_labels.items())
+    if info:
+        field["info"] = info
     return field
+
+
+def _label_code(code: Any) -> str:
+    """A value label's code as Stata shows it: pyreadstat gives the letter of an extended missing value such as .a."""
+    return f".{code}" if isinstance(code, str) else str(code)
 
 
 def _datastore_type(storage_type: str, display_format: str) -> str:

@@ -333,9 +333,9 @@ class TestXLoaderJobs(helpers.FunctionalRQTestBase):
             cli.invoke(ckan, ["jobs", "worker", "--burst"])
 
         assert stored_rows(resource["id"], ["sex", "age", "born", "seen", "gdp"]) == [
-            ("Male", "34", date(1990, 1, 2), datetime(2020, 1, 2, 8, 30), Decimal("1.5")),
-            ("Female", "Don't know", date(1985, 5, 6), None, None),
-            (None, "20", None, datetime(2021, 1, 1), Decimal("3.25")),
+            ("Male", 34, date(1990, 1, 2), datetime(2020, 1, 2, 8, 30), Decimal("1.5")),
+            ("Female", 99, date(1985, 5, 6), None, None),
+            (None, 20, None, datetime(2021, 1, 1), Decimal("3.25")),
             ("Male", None, date(2000, 1, 1), datetime(2022, 1, 1), Decimal("4.0")),
         ]
 
@@ -472,6 +472,75 @@ class TestXLoaderJobs(helpers.FunctionalRQTestBase):
 
         assert 'Could not load rows 1 to 2: sex: Invalid choice: "Other"' in db.get_job(job.id)["error"]["message"]
         assert stored_rows(resource_id, ["name", "sex"]) == [("Ana", "Female")]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    @pytest.mark.parametrize("url_type, content, error, reported", [
+        ("upload", b"x,z\n7,8\n", "Missing from the file: y. Not in the table: z.", True),
+        ("upload", b"x,x\n7,8\n", "The file repeats columns: x.", True),
+        ("upload", b"x,y\n7,8\n9,ten\n", "Could not load rows 1 to 2", True),
+        ("tabledesigner-ro", b"x,y\n7,8\n9,ten\n", "Could not load rows 1 to 2", False),
+    ], ids=["new file with other columns", "new file repeating a column", "new file with a bad row",
+            "reloaded file with a bad row"])
+    def test_a_refused_file_is_reported_only_when_it_is_new(self, cli, data, url_type, content, error, reported):
+        self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", get_response):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+        resource_id = data["metadata"]["resource_id"]
+        helpers.call_action("resource_patch", id=resource_id, url_type=url_type)
+        plugin = mock.Mock()
+
+        job = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(content)), \
+                mock.patch.object(jobs, "PluginImplementations", return_value=[plugin]):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        assert error in db.get_job(job.id)["error"]["message"]
+        reported_ids = [call.args[0]["id"] for call in plugin.after_refused_upload.call_args_list]
+        assert reported_ids == ([resource_id] if reported else [])
+        assert stored_rows(resource_id, ["x", "y"]) == [(1, 2), (2, 4), (3, 6), (4, 8), (5, 10)]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_a_first_file_refused_before_its_table_exists_is_not_reported(self, cli, data):
+        helpers.call_action("resource_patch", id=data["metadata"]["resource_id"], url_type="upload")
+        plugin = mock.Mock()
+
+        job = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(b"x,x\n7,8\n")), \
+                mock.patch.object(jobs, "PluginImplementations", return_value=[plugin]):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        assert "The file repeats columns: x." in db.get_job(job.id)["error"]["message"]
+        assert not plugin.after_refused_upload.called
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_a_plugin_failing_on_a_refused_file_keeps_the_refusal_as_the_error(self, cli, data):
+        self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", get_response):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+        helpers.call_action("resource_patch", id=data["metadata"]["resource_id"], url_type="upload")
+        plugin = mock.Mock(**{"after_refused_upload.side_effect": RuntimeError("The storage is down")})
+
+        job = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(b"x,z\n7,8\n")), \
+                mock.patch.object(jobs, "PluginImplementations", return_value=[plugin]):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        assert "Missing from the file: y. Not in the table: z." in db.get_job(job.id)["error"]["message"]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_a_loaded_file_without_a_data_timestamp_clears_the_old_one(self, cli, data):
+        resource_id = data["metadata"]["resource_id"]
+        helpers.call_action("resource_patch", id=resource_id, data_timestamp="2024-05-01T10:30:00")
+
+        self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", get_response):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        assert not helpers.call_action("resource_show", id=resource_id).get("data_timestamp")
 
     @needs_table_designer
     @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")

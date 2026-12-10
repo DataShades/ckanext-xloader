@@ -122,6 +122,58 @@ def rows_as_csv(path, fields):
     return text.getvalue()
 
 
+@pytest.mark.parametrize("chunk_rows", [1, 100])
+def test_only_columns_whose_values_all_have_a_label_are_choices(tmp_path, monkeypatch, chunk_rows):
+    monkeypatch.setattr(stata, "CHUNK_ROWS", chunk_rows)
+    path = str(tmp_path / "survey.dta")
+    pd.DataFrame({"age": [-99, 25, -98], "sex": [1, 2, 1]}).to_stata(
+        path,
+        write_index=False,
+        version=118,
+        variable_labels={"age": "Age in years"},
+        value_labels={"age": {-99: "Refused", -98: "Don't know"}, "sex": {1: "Male", 2: "Female"}},
+    )
+    fields = stata.DtaFile(path).fields()
+
+    assert fields == [
+        {
+            "id": "age",
+            "type": "int8",
+            "tdtype": "integer",
+            "info": {"label": "Age in years", "notes": "-99 = Refused; -98 = Don't know"},
+        },
+        {"id": "sex", "type": "text", "tdtype": "choice", "tdchoices": ["Male", "Female"]},
+    ]
+    assert rows_as_csv(path, fields) == "-99,Male\n25,Female\n-98,Male\n"
+
+
+@pytest.mark.parametrize("display_format", ["%td", "%tc"])
+def test_date_columns_whose_values_all_have_a_label_store_their_labels(tmp_path, display_format):
+    path = str(tmp_path / "survey.dta")
+    pyreadstat.write_dta(
+        pd.DataFrame({"stage": [0.0, 1.0]}),
+        path,
+        variable_format={"stage": display_format},
+        variable_value_labels={"stage": {0: "Start", 1: "Next"}},
+    )
+    fields = stata.DtaFile(path).fields()
+
+    assert fields == [{"id": "stage", "type": "text", "tdtype": "choice", "tdchoices": ["Start", "Next"]}]
+    assert rows_as_csv(path, fields) == "Start\nNext\n"
+
+
+def test_labels_of_extended_missing_values_show_their_stata_code(tmp_path):
+    path = str(tmp_path / "survey.dta")
+    pyreadstat.write_dta(
+        pd.DataFrame({"age": [25.0, -99.0, None]}),
+        path,
+        missing_user_values={"age": ["a"]},
+        variable_value_labels={"age": {-99: "Refused", "a": "Not asked"}},
+    )
+
+    assert stata.DtaFile(path).fields()[0]["info"] == {"notes": "-99 = Refused; .a = Not asked"}
+
+
 def test_whole_decimal_codes_are_written_as_whole_numbers(tmp_path):
     path = str(tmp_path / "codes.dta")
     pyreadstat.write_dta(

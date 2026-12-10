@@ -10,6 +10,7 @@ import datetime
 import os
 import traceback
 import sys
+from collections import Counter
 
 from psycopg2 import errors
 from six.moves.urllib.parse import urlsplit
@@ -18,10 +19,13 @@ from rq import get_current_job
 from rq.timeouts import JobTimeoutException
 import sqlalchemy as sa
 
+from ckan import model
 from ckan.lib.jobs import DEFAULT_QUEUE_NAME
+from ckan.plugins import PluginImplementations
 from ckan.plugins.toolkit import get_action, asbool, enqueue_job, ObjectNotFound, config, h
 
 from . import db, loader, stata
+from .interfaces import IXloader
 from .job_exceptions import JobError, HTTPError, DataTooBigError, FileCouldNotBeLoadedError, LoaderError, XLoaderTimeoutError
 from .utils import (
     READ_ONLY_URL_TYPE, cleanup_temp_file, datastore_resource_exists, set_resource_metadata, modify_input_url,
@@ -380,6 +384,7 @@ def _load_read_only_table(filepath, file_format, resource, data, logger):
 
     An existing table keeps its columns and table designer settings,
     and a file whose columns differ from them is refused.
+    The resource's data timestamp becomes the loaded file's, or none.
     '''
     if file_format == 'dta':
         source = stata.DtaFile(filepath)
@@ -390,16 +395,23 @@ def _load_read_only_table(filepath, file_format, resource, data, logger):
         update_resource(dict(read_only, id=resource['id']), patch_only=True)
 
     fields = _table_fields(resource['id'])
-    if fields is None:
-        fields = source.fields()
-        loader.create_empty_table(resource['id'], fields, logger)
-    else:
+    existing = fields is not None
+    try:
         _check_columns(fields, source.columns)
+        if not existing:
+            fields = source.fields()
+            loader.create_empty_table(resource['id'], fields, logger)
+        loader.replace_rows(resource['id'], source.rows(fields), logger)
+    except JobError:
+        if read_only and existing:
+            _notify_refused_upload(resource)
+        raise
 
-    loader.replace_rows(resource['id'], source.rows(fields), logger)
     loader.calculate_record_count(resource_id=resource['id'], logger=logger)
+    cleared = {'data_timestamp': None} if resource.get('data_timestamp') else {}
     update_resource(dict(
-        source.details,
+        cleared,
+        **source.details,
         id=resource['id'],
         hash=resource['hash'],
         datastore_active=True,
@@ -418,7 +430,12 @@ def _table_fields(resource_id):
 
 
 def _check_columns(fields, columns):
-    '''Refuses a file whose columns differ from its table's, naming the ones that differ.'''
+    '''Refuses a file that repeats a column or whose columns differ from its table's, naming them.'''
+    repeated = [column for column, count in Counter(columns).items() if count > 1]
+    if repeated:
+        raise JobError("The file repeats columns: {}.".format(', '.join(repeated)))
+    if fields is None:
+        return
     table_columns = [field['id'] for field in fields]
     missing = [column for column in table_columns if column not in columns]
     extra = [column for column in columns if column not in table_columns]
@@ -426,6 +443,19 @@ def _check_columns(fields, columns):
         raise JobError(
             "The file's columns don't match its table. Missing from the file: {}. Not in the table: {}.".format(
                 ', '.join(missing) or 'none', ', '.join(extra) or 'none'))
+
+
+def _notify_refused_upload(resource):
+    '''Tells the IXloader plugins that a table refused a newly attached file: an upload whose resource was not read-only yet.
+
+    An error of a plugin is only logged, so that the refusal stays the job's error.
+    '''
+    for plugin in PluginImplementations(IXloader):
+        try:
+            plugin.after_refused_upload(resource)
+        except Exception:
+            model.Session.rollback()
+            log.exception('%s could not handle the refused file of resource %s', plugin.name, resource['id'])
 
 
 def _sends_api_token(resource):

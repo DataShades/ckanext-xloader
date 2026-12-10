@@ -48,6 +48,16 @@ class IXloader(Interface):
         """
         pass
 
+    def after_refused_upload(self, resource_dict):
+        """ Called when the existing read-only table of a resource refuses
+        a newly attached file, because of its columns or one of its rows.
+        The table keeps its rows.
+
+        :param resource_dict: the resource with the refused file attached.
+        :type resource_dict: dict
+        """
+        pass
+
     def datastore_before_update(self, resource_id, existing_fields, new_headers):
         """ Called by the loader just before it is about to modify the
         DataStore table for a resource (truncate, drop+recreate, or create).
