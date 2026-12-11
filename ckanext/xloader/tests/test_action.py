@@ -189,3 +189,21 @@ class TestAction(object):
         api_token = get_xloader_user_apitoken()
 
         assert api_token == "random-api-token"
+
+    @pytest.mark.ckan_config("ckanext.xloader.api_token", "token")
+    def test_submit_ignores_make_table_again_for_non_sysadmin(self):
+        user = factories.User()
+        org = factories.Organization(users=[{"name": user["name"], "capacity": "editor"}])
+        dataset = factories.Dataset(owner_org=org["id"], user=user)
+        res = factories.Resource(package_id=dataset["id"], user=user, format="aaa")
+        with mock.patch(
+            "ckanext.xloader.action.enqueue_job",
+            return_value=mock.MagicMock(id=123),
+        ) as enqueue_mock:
+            helpers.call_action(
+                "xloader_submit",
+                context=dict(user=user["name"], ignore_auth=False),
+                resource_id=res["id"],
+                make_table_again=True,
+            )
+            assert enqueue_mock.call_args[0][1][0]["metadata"]["make_table_again"] is False

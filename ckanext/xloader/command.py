@@ -4,7 +4,7 @@ import sys
 import logging
 import ckan.plugins.toolkit as tk
 
-from ckanext.xloader.jobs import xloader_data_into_datastore_
+from ckanext.xloader.jobs import has_table_made_before_read_only_tables, xloader_data_into_datastore_
 from ckanext.xloader.utils import XLoaderFormats, get_xloader_user_apitoken
 
 
@@ -25,7 +25,9 @@ class XloaderCmd:
         logger.setLevel(logging.DEBUG)
         logger.propagate = False  # in case the config
 
-    def _submit_all_existing(self, sync=False, queue=None):
+    def _submit_all_existing(self, sync=False, queue=None, make_tables_again=False):
+        '''Submits the resources already in the DataStore, or only the ones whose table is to be made again.'''
+        from ckan import model
         from ckanext.datastore.backend \
             import get_all_resources_ids_in_datastore
         resource_ids = get_all_resources_ids_in_datastore()
@@ -34,13 +36,30 @@ class XloaderCmd:
             {'ignore_auth': True}, {})
         for resource_id in resource_ids:
             try:
-                resource_dict = tk.get_action('resource_show')(
-                    {'ignore_auth': True}, {'id': resource_id})
-            except tk.ObjectNotFound:
-                print('  Skipping resource {} found in datastore but not in '
-                      'metadata'.format(resource_id))
+                try:
+                    resource_dict = tk.get_action('resource_show')(
+                        {'ignore_auth': True}, {'id': resource_id})
+                except tk.ObjectNotFound:
+                    print('  Skipping resource {} found in datastore but not in '
+                          'metadata'.format(resource_id))
+                    continue
+                if make_tables_again:
+                    package = model.Package.get(resource_dict.get('package_id'))
+                    if (
+                        resource_dict.get('state') != 'active'
+                        or not package
+                        or package.state != 'active'
+                        or not has_table_made_before_read_only_tables(resource_dict)
+                    ):
+                        continue
+                self._submit_resource(
+                    resource_dict, user, indent=2, sync=sync, queue=queue, make_table_again=make_tables_again)
+            except Exception as e:
+                model.Session.rollback()
+                self.error_occured = True
+                print(str(e))
+                print('  ERROR submitting resource "{}" '.format(resource_id))
                 continue
-            self._submit_resource(resource_dict, user, indent=2, sync=sync, queue=queue)
 
     def _submit_all(self, sync=False, queue=None):
         # submit every package
@@ -83,7 +102,7 @@ class XloaderCmd:
                     resource['id']))
                 continue
 
-    def _submit_resource(self, resource, user, indent=0, sync=False, queue=None):
+    def _submit_resource(self, resource, user, indent=0, sync=False, queue=None, make_table_again=False):
         '''resource: resource dictionary
         '''
         indentation = ' ' * indent
@@ -112,6 +131,7 @@ class XloaderCmd:
         data_dict = {
             'resource_id': resource['id'],
             'ignore_hash': True,
+            'make_table_again': make_table_again,
         }
         if sync:
             data_dict['ckan_url'] = tk.config.get('ckan.site_url')

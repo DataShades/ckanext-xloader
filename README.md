@@ -578,6 +578,13 @@ not tabular):
 
     ckan -c /etc/ckan/default/ckan.ini xloader submit all-existing
 
+Re-submit only the uploaded CSV and Stata `.dta` files whose table was made
+before `ckanext.xloader.uploads_as_read_only_tables` was turned on (every
+column is text). Each table is made again from its file as a read-only table,
+and keeps its column labels and descriptions. Add `--dry-run` to list them:
+
+    ckan -c /etc/ckan/default/ckan.ini xloader submit uploads-as-read-only-tables
+
 **Full list of XLoader CLI commands**:
 
     ckan -c /etc/ckan/default/ckan.ini xloader --help

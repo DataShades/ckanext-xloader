@@ -3,6 +3,7 @@
 import sys
 import click
 from ckanext.xloader.command import XloaderCmd
+from ckanext.xloader.utils import uploads_as_read_only_tables
 
 # Click commands for CKAN 2.9 and above
 
@@ -32,6 +33,10 @@ def status():
 def submit(dataset_spec, y, dry_run, queue, sync):
     """
         xloader submit [options] <dataset-spec>
+
+        <dataset-spec> is a dataset name or id, 'all', 'all-existing', or
+        'uploads-as-read-only-tables' for the uploaded CSV and .dta files
+        whose table was made before read-only tables.
     """
     cmd = XloaderCmd(dry_run)
 
@@ -42,6 +47,13 @@ def submit(dataset_spec, y, dry_run, queue, sync):
         _confirm_or_abort(y, dry_run)
         cmd._setup_xloader_logger()
         cmd._submit_all_existing(sync=sync, queue=queue)
+    elif dataset_spec == 'uploads-as-read-only-tables':
+        if not uploads_as_read_only_tables():
+            print('ckanext.xloader.uploads_as_read_only_tables is off, so no upload becomes a read-only table')
+            sys.exit(1)
+        _confirm_or_abort(y, dry_run)
+        cmd._setup_xloader_logger()
+        cmd._submit_all_existing(sync=sync, queue=queue, make_tables_again=True)
     else:
         pkg_name_or_id = dataset_spec
         cmd._setup_xloader_logger()
