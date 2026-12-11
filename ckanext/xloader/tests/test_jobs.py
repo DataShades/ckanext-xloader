@@ -2,6 +2,7 @@
 
 import pytest
 import io
+import logging
 import os
 
 from datetime import date, datetime
@@ -19,6 +20,7 @@ from unittest import mock
 
 from ckanext.datastore.backend.postgres import get_read_engine
 from ckanext.xloader import column_types, db, jobs
+from ckanext.xloader.job_exceptions import JobError
 
 
 _TEST_FILE_CONTENT = "x, y\n1,2\n2,4\n3,6\n4,8\n5,10"
@@ -46,6 +48,12 @@ def response_with(content):
         resp.headers = headers
         return resp
     return get_content_response
+
+
+def load_now(data, content):
+    """Load this file content in the test's process: the jobs worker loads only the plugins of the ini file."""
+    with mock.patch("ckanext.xloader.jobs.get_response", response_with(content)):
+        jobs.xloader_data_into_datastore_(data, None, logging.getLogger(__name__))
 
 
 def survey_dta(path, columns=("sex", "age", "born", "seen", "gdp")):
@@ -419,6 +427,77 @@ class TestXLoaderJobs(helpers.FunctionalRQTestBase):
             "datastore_info", id=resource["id"])["fields"]}
         assert labels["sex"] == "Sex of the respondent"
         assert stored_rows(resource["id"], ["_id", "sex"]) == [(1, "Male"), (2, "Female"), (3, None), (4, "Male")]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckan.plugins", "xloader datastore tabledesigner")
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_a_table_made_before_read_only_tables_is_made_again_with_its_descriptions(self, data):
+        resource_id = data["metadata"]["resource_id"]
+        data["metadata"]["make_table_again"] = True
+        helpers.call_action("datastore_create", resource_id=resource_id, force=True, records=[{"x": "7", "y": "8"}],
+                            fields=[{"id": "x", "type": "text", "info": {"label": "Times", "notes": "The first factor"}},
+                                    {"id": "y", "type": "text"}])
+
+        load_now(data, _TEST_FILE_CONTENT.encode())
+
+        fields = helpers.call_action("datastore_info", id=resource_id)["fields"]
+        assert [(f["id"], f["type"]) for f in fields] == [("x", "int8"), ("y", "int8")]
+        assert fields[0]["info"] == {"label": "Times", "notes": "The first factor"}
+        assert stored_rows(resource_id, ["x", "y"]) == [(1, 2), (2, 4), (3, 6), (4, 8), (5, 10)]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckan.plugins", "xloader datastore tabledesigner")
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_a_table_made_before_read_only_tables_is_kept_when_the_job_does_not_ask(self, data):
+        resource_id = data["metadata"]["resource_id"]
+        helpers.call_action("datastore_create", resource_id=resource_id, force=True, records=[{"x": "7", "y": "8"}],
+                            fields=[{"id": "x", "type": "text"}, {"id": "y", "type": "text"}])
+
+        load_now(data, _TEST_FILE_CONTENT.encode())
+
+        fields = helpers.call_action("datastore_info", id=resource_id)["fields"]
+        assert [(f["id"], f["type"]) for f in fields] == [("x", "text"), ("y", "text")]
+        assert stored_rows(resource_id, ["x", "y"])[0] == ("1", "2")
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckan.plugins", "xloader datastore tabledesigner")
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    @pytest.mark.parametrize("content, problem", [
+        (b"x,,y\n1,2,3\n", "Column 2 has values but no name in the header"),
+        (b"_id,x,y\n1,2,3\n", "The file has column names the DataStore does not allow: _id."),
+    ])
+    def test_a_table_made_before_read_only_tables_stays_when_its_file_is_refused(self, data, content, problem):
+        resource_id = data["metadata"]["resource_id"]
+        data["metadata"]["make_table_again"] = True
+        helpers.call_action("datastore_create", resource_id=resource_id, force=True, records=[{"x": "7", "y": "8"}],
+                            fields=[{"id": "x", "type": "text", "info": {"label": "Times"}}, {"id": "y", "type": "text"}])
+
+        with pytest.raises(JobError, match=problem):
+            load_now(data, content)
+
+        fields = helpers.call_action("datastore_info", id=resource_id)["fields"]
+        assert [(f["id"], f["type"], f.get("info", {}).get("label")) for f in fields] == [("x", "text", "Times"), ("y", "text", None)]
+        assert stored_rows(resource_id, ["x", "y"]) == [("7", "8")]
+        assert helpers.call_action("resource_show", id=resource_id)["url_type"] == "upload"
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckan.plugins", "xloader datastore tabledesigner")
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_a_linked_file_with_only_text_columns_keeps_its_table(self, data, tmp_path):
+        """Only an uploaded file's table is made again: a link's text table is its read-only table."""
+        first, second = tmp_path / "first.dta", tmp_path / "second.dta"
+        pd.DataFrame({"country": ["BR"]}).to_stata(first, write_index=False, version=118)
+        pd.DataFrame({"city": ["Lima"]}).to_stata(second, write_index=False, version=118)
+        resource = factories.Resource(url="http://example.com/survey.dta", format="DTA")
+        data["metadata"]["resource_id"] = resource["id"]
+        data["metadata"]["original_url"] = resource["url"]
+        data["metadata"]["make_table_again"] = True
+        load_now(data, first.read_bytes())
+
+        with pytest.raises(JobError, match="Missing from the file: country. Not in the table: city."):
+            load_now(data, second.read_bytes())
+
+        assert stored_rows(resource["id"], ["country"]) == [("BR",)]
 
     @needs_table_designer
     @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")

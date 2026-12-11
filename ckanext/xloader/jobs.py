@@ -21,8 +21,9 @@ import sqlalchemy as sa
 
 from ckan import model
 from ckan.lib.jobs import DEFAULT_QUEUE_NAME
-from ckan.plugins import PluginImplementations
+from ckan.plugins import PluginImplementations, plugin_loaded
 from ckan.plugins.toolkit import get_action, asbool, enqueue_job, ObjectNotFound, config, h
+from ckanext.datastore.helpers import is_valid_field_name
 
 from . import db, loader, stata
 from .interfaces import IXloader
@@ -39,6 +40,7 @@ log = logging.getLogger(__name__)
 
 CHUNK_SIZE = 16 * 1024  # 16kb
 DOWNLOAD_TIMEOUT = 30
+READ_ONLY_TABLE_FORMATS = ('csv', 'dta')
 
 RETRYABLE_ERRORS = (
     errors.DeadlockDetected,
@@ -274,7 +276,7 @@ def xloader_data_into_datastore_(input, job_dict, logger):
 
     try:
         file_format = (resource.get('format') or '').lower()
-        read_only_table = uploads_as_read_only_tables() and file_format in ('csv', 'dta')
+        read_only_table = uploads_as_read_only_tables() and file_format in READ_ONLY_TABLE_FORMATS
         read_only = _read_only(resource) if read_only_table else {}
         if (resource.get('hash') == file_hash
                 and not data.get('ignore_hash') and not read_only):
@@ -384,6 +386,8 @@ def _load_read_only_table(filepath, file_format, resource, data, logger):
 
     An existing table keeps its columns and table designer settings,
     and a file whose columns differ from them is refused.
+    When the job asks for it (`make_table_again`), a table made before read-only tables
+    is made again from the file, and keeps its column labels and descriptions.
     The resource's data timestamp becomes the loaded file's, or none.
     '''
     if file_format == 'dta':
@@ -391,15 +395,18 @@ def _load_read_only_table(filepath, file_format, resource, data, logger):
     else:
         source = loader.CsvFile(filepath, resource.get('format'), logger)
     read_only = _read_only(resource)
-    if read_only:
-        update_resource(dict(read_only, id=resource['id']), patch_only=True)
-
     fields = _table_fields(resource['id'])
+    old_fields = []
+    if data.get('make_table_again') and _made_before_read_only_tables(resource, fields):
+        old_fields, fields = fields, None
     existing = fields is not None
     try:
         _check_columns(fields, source.columns)
         if not existing:
-            fields = source.fields()
+            fields = _with_descriptions(source.fields(), old_fields)
+        if read_only:
+            update_resource(dict(read_only, id=resource['id']), patch_only=True)
+        if not existing:
             loader.create_empty_table(resource['id'], fields, logger)
         loader.replace_rows(resource['id'], source.rows(fields), logger)
     except JobError:
@@ -423,17 +430,63 @@ def _load_read_only_table(filepath, file_format, resource, data, logger):
 def _table_fields(resource_id):
     '''The fields of a resource's table, or None when it has none.'''
     try:
-        info = get_action('datastore_info')({'ignore_auth': True}, {'id': resource_id})
+        info = get_action('datastore_info')(
+            {'ignore_auth': True},
+            {'id': resource_id, 'include_meta': False, 'include_fields_schema': False},
+        )
     except ObjectNotFound:
         return None
     return [field for field in info['fields'] if not field['id'].startswith('_')]
 
 
+def _made_before_read_only_tables(resource, fields):
+    '''Whether these are the fields of an uploaded file's table that the standard load made, before read-only tables.
+
+    The standard load makes every column text and gives it no table designer type.
+    Without the Table Designer plugin no table shows these types, so none is taken for such a table.
+    '''
+    return (
+        bool(fields)
+        and plugin_loaded('tabledesigner')
+        and resource.get('url_type') in ('upload', READ_ONLY_URL_TYPE)
+        and all(field['type'] == 'text' and not field.get('tdtype') for field in fields))
+
+
+def has_table_made_before_read_only_tables(resource):
+    '''Whether the resource is an uploaded CSV or .dta file with a table made before read-only tables.
+
+    `xloader submit uploads-as-read-only-tables` makes that table again, as a read-only table.
+    '''
+    file_format = (resource.get('format') or '').lower()
+    if (
+        file_format not in READ_ONLY_TABLE_FORMATS
+        or resource.get('url_type') not in ('upload', READ_ONLY_URL_TYPE)
+        or not plugin_loaded('tabledesigner')
+    ):
+        return False
+    return _made_before_read_only_tables(resource, _table_fields(resource['id']))
+
+
+def _with_descriptions(fields, old_fields):
+    '''The fields of a new table, with the column labels and descriptions of the table it replaces.'''
+    old_info = {field['id']: field.get('info') or {} for field in old_fields}
+    for field in fields:
+        kept = {
+            key: value for key, value in old_info.get(field['id'], {}).items()
+            if key in ('label', 'notes') and value}
+        if kept:
+            field['info'] = dict(field.get('info') or {}, **kept)
+    return fields
+
+
 def _check_columns(fields, columns):
-    '''Refuses a file that repeats a column or whose columns differ from its table's, naming them.'''
+    '''Refuses a file whose columns repeat, have a name the DataStore does not allow, or differ from its table's.'''
     repeated = [column for column, count in Counter(columns).items() if count > 1]
     if repeated:
         raise JobError("The file repeats columns: {}.".format(', '.join(repeated)))
+    not_allowed = [column for column in columns if not is_valid_field_name(column)]
+    if not_allowed:
+        raise JobError("The file has column names the DataStore does not allow: {}.".format(', '.join(not_allowed)))
     if fields is None:
         return
     table_columns = [field['id'] for field in fields]

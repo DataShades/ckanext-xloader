@@ -13,7 +13,7 @@ from six import text_type as str
 
 from decimal import Decimal
 
-from ckan.tests import factories
+from ckan.tests import factories, helpers
 from ckanext.xloader import loader
 from ckanext.xloader.loader import get_write_engine
 from ckanext.xloader.job_exceptions import LoaderError
@@ -1949,3 +1949,19 @@ class TestLoadTabulator(TestLoadBase):
                 u"Citizens Connect App",
             ),
         ]  # noqa
+
+
+@pytest.mark.usefixtures("clean_db", "with_plugins")
+@pytest.mark.ckan_config("ckan.plugins", "datastore xloader activity")
+def test_delete_datastore_resource_with_the_activity_plugin(migrate_db_for):
+    """CKAN saves the resource when its table is deleted, and the activity plugin refuses a save without a user."""
+    migrate_db_for("activity")
+    user = factories.Sysadmin()
+    resource = factories.Resource()
+    helpers.call_action(
+        "datastore_create", {"user": user["name"]}, resource_id=resource["id"], force=True,
+        fields=[{"id": "x", "type": "text"}])
+
+    loader.delete_datastore_resource(resource["id"])
+
+    assert not helpers.call_action("resource_show", id=resource["id"])["datastore_active"]

@@ -62,6 +62,9 @@ def xloader_submit(context, data_dict):
     :param ignore_hash: If set to True, the xloader will reload the file
         even if it haven't changed. (optional, default: False)
     :type ignore_hash: bool
+    :param make_table_again: If set to True, a table made before read-only
+        tables is made again from its file. (optional, default: False)
+    :type make_table_again: bool
 
     Returns ``True`` if the job has been submitted and ``False`` if the job
     has not been submitted, i.e. when ckanext-xloader is not configured.
@@ -170,6 +173,7 @@ def xloader_submit(context, data_dict):
         'result_url': callback_url,
         'metadata': {
             'ignore_hash': data_dict.get('ignore_hash', False),
+            'make_table_again': data_dict.get('make_table_again', False),
             'ckan_url': config['ckan.site_url'],
             'resource_id': res_id,
             'set_url_type': data_dict.get('set_url_type', False),
