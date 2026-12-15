@@ -1,5 +1,6 @@
 # encoding: utf-8
 
+import csv
 import pytest
 import io
 import logging
@@ -9,6 +10,7 @@ from datetime import date, datetime
 from decimal import Decimal
 
 import pandas as pd
+import psycopg2
 import sqlalchemy as sa
 from requests import Response
 
@@ -19,7 +21,8 @@ from ckan.tests import helpers, factories
 from unittest import mock
 
 from ckanext.datastore.backend.postgres import get_read_engine
-from ckanext.xloader import column_types, db, jobs
+from ckanext.xloader import column_types, db, jobs, stata
+from ckanext.xloader.validation_errors import ChunkErrorCollector, ValidationReportWriter, _format_row_errors
 from ckanext.xloader.job_exceptions import JobError
 
 
@@ -77,6 +80,22 @@ def stored_rows(resource_id, columns):
     with get_read_engine().connect() as connection:
         return [tuple(row) for row in connection.execute(sa.text('SELECT {} FROM "{}" ORDER BY _id'.format(
             ", ".join('"{}"'.format(column) for column in columns), resource_id)))]
+
+
+def capture_report_plugin():
+    """Return a mock IXloader plugin and the list of validation reports it receives."""
+    captured = []
+
+    def save_validation_report(resource_dict, report_path, error_count):
+        raw = None
+        rows = None
+        if report_path is not None:
+            with open(report_path, "rb") as report_file:
+                raw = report_file.read()
+            rows = list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))))
+        captured.append((resource_dict, error_count, raw, rows))
+
+    return mock.Mock(**{"save_validation_report.side_effect": save_validation_report}), captured
 
 
 def get_large_response(download_url, headers):
@@ -382,10 +401,10 @@ class TestXLoaderJobs(helpers.FunctionalRQTestBase):
 
     @needs_table_designer
     @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
-    def test_refused_dta_rows_keep_the_resource_details(self, cli, data, create_with_upload, tmp_path):
+    def test_refused_dta_columns_keep_the_resource_details(self, cli, data, create_with_upload, tmp_path):
         first, second = tmp_path / "first.dta", tmp_path / "second.dta"
         pd.DataFrame({"year": [2020]}).to_stata(first, write_index=False, version=118, data_label="Survey 2022")
-        pd.DataFrame({"year": ["unknown"]}).to_stata(second, write_index=False, version=118, data_label="Survey 2023")
+        pd.DataFrame({"yr": [2021]}).to_stata(second, write_index=False, version=118, data_label="Survey 2023")
         resource = create_with_upload(
             first.read_bytes(), "survey.dta", url="http://data", package_id=factories.Dataset()["id"], format="DTA"
         )
@@ -398,7 +417,7 @@ class TestXLoaderJobs(helpers.FunctionalRQTestBase):
         with mock.patch("ckanext.xloader.jobs.get_response", response_with(second.read_bytes())):
             cli.invoke(ckan, ["jobs", "worker", "--burst"])
 
-        assert "Could not load rows 1 to 1" in db.get_job(job.id)["error"]["message"]
+        assert "Missing from the file: year. Not in the table: yr." in db.get_job(job.id)["error"]["message"]
         assert helpers.call_action("resource_show", id=resource["id"])["name"] == "Survey 2022"
         assert stored_rows(resource["id"], ["year"]) == [(2020,)]
 
@@ -518,49 +537,392 @@ class TestXLoaderJobs(helpers.FunctionalRQTestBase):
 
     @needs_table_designer
     @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
-    def test_refused_row_keeps_the_old_rows(self, cli, data):
+    def test_invalid_row_loads_valid_rows_and_writes_validation_report(self, cli, data):
         self.enqueue(jobs.xloader_data_into_datastore, [data])
         with mock.patch("ckanext.xloader.jobs.get_response", get_response):
             cli.invoke(ckan, ["jobs", "worker", "--burst"])
         resource_id = data["metadata"]["resource_id"]
 
+        plugin, captured = capture_report_plugin()
         job = self.enqueue(jobs.xloader_data_into_datastore, [data])
-        with mock.patch("ckanext.xloader.jobs.get_response", response_with(b"x,y\n7,8\n9,ten\n")):
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(b"x,y\n7,8\n9,ten\n")), \
+                mock.patch.object(jobs, "PluginImplementations", return_value=[plugin]):
             cli.invoke(ckan, ["jobs", "worker", "--burst"])
 
-        assert "Could not load rows 1 to 2" in db.get_job(job.id)["error"]["message"]
-        assert stored_rows(resource_id, ["x", "y"]) == [(1, 2), (2, 4), (3, 6), (4, 8), (5, 10)]
+        job_info = db.get_job(job.id)
+        assert job_info["status"] == "complete"
+        assert stored_rows(resource_id, ["x", "y"]) == [(7, 8)]
+        assert not helpers.call_action("resource_show", id=resource_id)["datastore_contains_all_records_of_source_file"]
+        assert any("skipped 1 row (1 validation error)" in entry["message"] for entry in job_info["logs"])
+        assert len(captured) == 1
+        res_dict, error_count, raw, report_rows = captured[0]
+        assert raw.startswith(b"\xef\xbb\xbf")
+        assert (res_dict["id"], error_count) == (resource_id, 1)
+        assert report_rows[0]["row"] == "3"
+        assert report_rows[0]["column"] == "y"
+        assert report_rows[0]["value"] == "ten"
+        assert "bigint" in report_rows[0]["error"]
 
     @needs_table_designer
     @pytest.mark.ckan_config("ckan.plugins", "xloader datastore tabledesigner")
     @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
-    def test_row_breaking_a_table_designer_rule_is_refused_with_the_problem(self, cli, data):
+    def test_table_designer_validation_errors_are_collected_into_report(self, data):
         from ckanext.tabledesigner.datastore import create_table
 
         resource_id = data["metadata"]["resource_id"]
         create_table(resource_id, [
-            {"id": "name", "type": "text", "tdtype": "text", "tdpkreq": ""},
+            {"id": "code", "type": "text", "tdtype": "text", "tdpkreq": "pk"},
             {"id": "sex", "type": "text", "tdtype": "choice", "tdchoices": ["Female", "Male"], "tdpkreq": ""},
+            {"id": "age", "type": "int8", "tdtype": "integer", "tdpkreq": "req", "tdmaximum": "100"},
         ], {"ignore_auth": True})
-        helpers.call_action("datastore_upsert", resource_id=resource_id, method="insert", force=True,
-                            records=[{"name": "Ana", "sex": "Female"}])
 
+        plugin, captured = capture_report_plugin()
+        csv_bytes = (
+            "code,sex,age\n"
+            "A1,Female,25\n"
+            "A2,Población,150\n"
+            "A3,Male,\n"
+            "A1,Male,40\n"
+            "A4,Male,30\n"
+        ).encode("utf-8-sig")
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(csv_bytes)), \
+                mock.patch.object(jobs, "PluginImplementations", return_value=[plugin]):
+            jobs.xloader_data_into_datastore_(data, {}, logging.getLogger(__name__))
+
+        assert stored_rows(resource_id, ["code", "sex", "age"]) == [("A1", "Female", 25), ("A4", "Male", 30)]
+        assert len(captured) == 1
+        _res_dict, error_count, _raw, rows = captured[0]
+        assert error_count == 4
+        assert rows == [
+            {"row": "3", "column": "sex", "value": "Población", "error": 'Invalid choice: "Población"'},
+            {"row": "3", "column": "age", "value": "150", "error": 'Above maximum: "100"'},
+            {"row": "4", "column": "age", "value": "", "error": "Missing value"},
+            {"row": "5", "column": "code", "value": "A1", "error": "Duplicate primary key"},
+        ]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_only_failing_chunk_uses_error_collector_and_preserves_row_numbers(self, data, monkeypatch):
+        load_now(data, _TEST_FILE_CONTENT.encode())
+        resource_id = data["metadata"]["resource_id"]
+        monkeypatch.setattr(column_types, "CHUNK_ROWS", 2)
+
+        plugin, captured = capture_report_plugin()
+        # Line 1: header, Line 2: 1,2, Line 3: blank, Line 4: 3,4, Line 5: 5,bad, Line 6: 7,8.
+        # Only the chunk with line 5 should enter ChunkErrorCollector; line number must not shift after line 3.
+        csv_bytes = b"x,y\n1,2\n\n3,4\n5,bad\n7,8\n"
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(csv_bytes)), \
+                mock.patch.object(jobs, "PluginImplementations", return_value=[plugin]), \
+                mock.patch.object(ChunkErrorCollector, "insert_chunk", autospec=True, side_effect=ChunkErrorCollector.insert_chunk) as fallback:
+            jobs.xloader_data_into_datastore_(data, {}, logging.getLogger(__name__))
+
+        assert fallback.call_count == 1
+        assert stored_rows(resource_id, ["x", "y"]) == [(1, 2), (3, 4), (7, 8)]
+        assert captured[0][3] == [{
+            "row": "5",
+            "column": "y",
+            "value": "bad",
+            "error": 'invalid input syntax for type bigint: "bad"',
+        }]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_whitespace_only_line_is_skipped_without_false_errors(self, data):
+        load_now(data, _TEST_FILE_CONTENT.encode())
+        resource_id = data["metadata"]["resource_id"]
+        plugin, captured = capture_report_plugin()
+
+        # Line 1: header, Line 2: 1,2, Line 3: spaces only, Line 4: 3,bad.
+        csv_bytes = b"x,y\n1,2\n   \n3,bad\n"
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(csv_bytes)), \
+                mock.patch.object(jobs, "PluginImplementations", return_value=[plugin]):
+            jobs.xloader_data_into_datastore_(data, {}, logging.getLogger(__name__))
+
+        assert stored_rows(resource_id, ["x", "y"]) == [(1, 2)]
+        assert captured[0][3] == [{
+            "row": "4",
+            "column": "y",
+            "value": "bad",
+            "error": 'invalid input syntax for type bigint: "bad"',
+        }]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckan.plugins", "xloader datastore tabledesigner")
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_duplicate_primary_key_across_two_chunks(self, data, monkeypatch):
+        from ckanext.tabledesigner.datastore import create_table
+
+        resource_id = data["metadata"]["resource_id"]
+        create_table(resource_id, [
+            {"id": "code", "type": "text", "tdtype": "text", "tdpkreq": "pk"},
+            {"id": "val", "type": "int8", "tdtype": "integer", "tdpkreq": ""},
+        ], {"ignore_auth": True})
+        monkeypatch.setattr(column_types, "CHUNK_ROWS", 2)
+
+        plugin, captured = capture_report_plugin()
+        # Chunk 1 (header + row 2): A1,10 (fast COPY). Chunk 2 (rows 3-4): A2,20 + A1,30 (duplicate of chunk 1).
+        csv_bytes = b"code,val\nA1,10\nA2,20\nA1,30\nA3,40\n"
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(csv_bytes)), \
+                mock.patch.object(jobs, "PluginImplementations", return_value=[plugin]), \
+                mock.patch.object(ChunkErrorCollector, "insert_chunk", autospec=True, side_effect=ChunkErrorCollector.insert_chunk) as fallback:
+            jobs.xloader_data_into_datastore_(data, {}, logging.getLogger(__name__))
+
+        assert fallback.call_count == 1
+        assert stored_rows(resource_id, ["code", "val"]) == [("A1", 10), ("A2", 20), ("A3", 40)]
+        assert captured[0][3] == [
+            {"row": "4", "column": "code", "value": "A1", "error": "Duplicate primary key"},
+        ]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_file_where_every_row_fails_completes_with_empty_table_and_report(self, cli, data):
+        self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", get_response):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+        resource_id = data["metadata"]["resource_id"]
+
+        plugin, captured = capture_report_plugin()
         job = self.enqueue(jobs.xloader_data_into_datastore, [data])
-        with mock.patch("ckanext.xloader.jobs.get_response", response_with(b"name,sex\nBo,Male\nCy,Other\n")):
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(b"x,y\n1,bad1\n2,bad2\n")), \
+                mock.patch.object(jobs, "PluginImplementations", return_value=[plugin]):
             cli.invoke(ckan, ["jobs", "worker", "--burst"])
 
-        assert 'Could not load rows 1 to 2: sex: Invalid choice: "Other"' in db.get_job(job.id)["error"]["message"]
-        assert stored_rows(resource_id, ["name", "sex"]) == [("Ana", "Female")]
+        assert db.get_job(job.id)["status"] == "complete"
+        assert stored_rows(resource_id, ["x", "y"]) == []
+        assert not helpers.call_action("resource_show", id=resource_id)["datastore_contains_all_records_of_source_file"]
+        assert [(r["row"], r["column"], r["value"]) for r in captured[0][3]] == [
+            ("2", "y", "bad1"),
+            ("3", "y", "bad2"),
+        ]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_multiline_cell_type_error_reports_column_and_value(self, data):
+        load_now(data, _TEST_FILE_CONTENT.encode())
+        resource_id = data["metadata"]["resource_id"]
+        plugin, captured = capture_report_plugin()
+
+        csv_bytes = b'x,y\n1,"bad\nvalue"\n2,4\n'
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(csv_bytes)), \
+                mock.patch.object(jobs, "PluginImplementations", return_value=[plugin]):
+            jobs.xloader_data_into_datastore_(data, {}, logging.getLogger(__name__))
+
+        assert stored_rows(resource_id, ["x", "y"]) == [(2, 4)]
+        assert captured[0][3] == [{
+            "row": "2",
+            "column": "y",
+            "value": "bad\nvalue",
+            "error": 'invalid input syntax for type bigint: "bad\nvalue"',
+        }]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_clean_reupload_clears_previous_validation_report(self, data):
+        resource_id = data["metadata"]["resource_id"]
+        load_now(data, _TEST_FILE_CONTENT.encode())
+        load_now(data, b"x,y\n1,2\n3,bad\n")
+        assert helpers.call_action("resource_show", id=resource_id)["datastore_contains_all_records_of_source_file"] is False
+
+        plugin, captured = capture_report_plugin()
+        with mock.patch("ckanext.xloader.jobs.get_response", get_response), \
+                mock.patch.object(jobs, "PluginImplementations", return_value=[plugin]):
+            jobs.xloader_data_into_datastore_(data, {}, logging.getLogger(__name__))
+
+        assert len(captured) == 1
+        res_dict, error_count, raw, rows = captured[0]
+        assert res_dict["id"] == resource_id
+        assert (error_count, raw, rows) == (0, None, None)
+        assert helpers.call_action("resource_show", id=resource_id)["datastore_contains_all_records_of_source_file"] is True
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_non_read_only_load_clears_previous_validation_report(self, data):
+        resource_id = data["metadata"]["resource_id"]
+        helpers.call_action("resource_patch", id=resource_id, url_type="", format="CSV")
+        plugin, captured = capture_report_plugin()
+
+        with mock.patch("ckanext.xloader.jobs.get_response", get_response), \
+                mock.patch.object(jobs, "PluginImplementations", return_value=[plugin]):
+            jobs.xloader_data_into_datastore_(data, {}, logging.getLogger(__name__))
+
+        assert len(captured) == 1
+        res_dict, error_count, raw, rows = captured[0]
+        assert res_dict["id"] == resource_id
+        assert (error_count, raw, rows) == (0, None, None)
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_validation_report_plugin_error_does_not_abort_load(self, data):
+        load_now(data, _TEST_FILE_CONTENT.encode())
+        resource_id = data["metadata"]["resource_id"]
+        plugin = mock.Mock(**{"save_validation_report.side_effect": RuntimeError("S3 unavailable")})
+
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(b"x,y\n7,8\n9,ten\n")), \
+                mock.patch.object(jobs, "PluginImplementations", return_value=[plugin]):
+            jobs.xloader_data_into_datastore_(data, {}, logging.getLogger(__name__))
+
+        assert stored_rows(resource_id, ["x", "y"]) == [(7, 8)]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_multiple_failing_chunks_and_special_column_names(self, data, monkeypatch):
+        resource_id = data["metadata"]["resource_id"]
+        load_now(data, b"rate %,score\n1,10\n")
+        monkeypatch.setattr(column_types, "CHUNK_ROWS", 2)
+
+        plugin, captured = capture_report_plugin()
+        # Line 1: header, Line 2: 1,bad (chunk 1), Line 3: 2,20 + Line 4: 3,overflow (chunk 2)
+        csv_bytes = b"rate %,score\n1,bad\n2,20\n3,99999999999999999999999\n"
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(csv_bytes)), \
+                mock.patch.object(jobs, "PluginImplementations", return_value=[plugin]):
+            jobs.xloader_data_into_datastore_(data, {}, logging.getLogger(__name__))
+
+        assert stored_rows(resource_id, ["rate %", "score"]) == [(2, 20)]
+        assert [(r["row"], r["column"], r["value"]) for r in captured[0][3]] == [
+            ("2", "score", "bad"),
+            ("4", "score", "99999999999999999999999"),
+        ]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_new_file_with_bad_row_is_not_refused(self, data):
+        load_now(data, _TEST_FILE_CONTENT.encode())
+        resource_id = data["metadata"]["resource_id"]
+        helpers.call_action("resource_patch", id=resource_id, url_type="upload")
+        plugin = mock.Mock()
+
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(b"x,y\n7,8\n9,ten\n")), \
+                mock.patch.object(jobs, "PluginImplementations", return_value=[plugin]):
+            jobs.xloader_data_into_datastore_(data, {}, logging.getLogger(__name__))
+
+        assert not plugin.after_refused_upload.called
+        assert plugin.save_validation_report.called
+        assert stored_rows(resource_id, ["x", "y"]) == [(7, 8)]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_mid_load_db_error_keeps_old_rows_and_notifies_refused_upload(self, data, monkeypatch):
+        load_now(data, _TEST_FILE_CONTENT.encode())
+        resource_id = data["metadata"]["resource_id"]
+        helpers.call_action("resource_patch", id=resource_id, url_type="upload")
+        monkeypatch.setattr(column_types, "CHUNK_ROWS", 2)
+        plugin = mock.Mock()
+
+        # Chunk 1 loads cleanly via COPY; chunk 2 hits a raw psycopg2 error inside the fallback (e.g. NUL byte).
+        csv_bytes = b"x,y\n7,8\n9,10\n11,bad\n"
+        nul_error = psycopg2.DataError('invalid byte sequence for encoding "UTF8": 0x00')
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(csv_bytes)), \
+                mock.patch.object(jobs, "PluginImplementations", return_value=[plugin]), \
+                mock.patch.object(ChunkErrorCollector, "insert_chunk", side_effect=nul_error):
+            with pytest.raises(JobError, match="Error during the load into PostgreSQL"):
+                jobs.xloader_data_into_datastore_(data, {}, logging.getLogger(__name__))
+
+        assert stored_rows(resource_id, ["x", "y"]) == [(1, 2), (2, 4), (3, 6), (4, 8), (5, 10)]
+        assert [call.args[0]["id"] for call in plugin.after_refused_upload.call_args_list] == [resource_id]
+        assert not plugin.save_validation_report.called
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_db_outage_during_fallback_keeps_old_rows_without_refusing_upload(self, data, monkeypatch):
+        load_now(data, _TEST_FILE_CONTENT.encode())
+        resource_id = data["metadata"]["resource_id"]
+        helpers.call_action("resource_patch", id=resource_id, url_type="upload")
+        monkeypatch.setattr(column_types, "CHUNK_ROWS", 2)
+        plugin = mock.Mock()
+
+        csv_bytes = b"x,y\n7,8\n9,10\n11,bad\n"
+        outage = psycopg2.OperationalError("server closed the connection unexpectedly")
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(csv_bytes)), \
+                mock.patch.object(jobs, "PluginImplementations", return_value=[plugin]), \
+                mock.patch.object(ChunkErrorCollector, "insert_chunk", side_effect=outage):
+            with pytest.raises(psycopg2.OperationalError, match="server closed the connection"):
+                jobs.xloader_data_into_datastore_(data, {}, logging.getLogger(__name__))
+
+        assert stored_rows(resource_id, ["x", "y"]) == [(1, 2), (2, 4), (3, 6), (4, 8), (5, 10)]
+        assert not plugin.after_refused_upload.called
+        assert not plugin.save_validation_report.called
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckan.plugins", "xloader datastore tabledesigner")
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_dta_with_invalid_rows_loads_valid_rows_and_preserves_exact_values(self, data, create_with_upload, tmp_path):
+        from ckanext.tabledesigner.datastore import create_table
+
+        first, second = tmp_path / "first.dta", tmp_path / "second.dta"
+        pd.DataFrame({
+            "year": [2020],
+            "share": [1.5],
+            "day": [datetime(2020, 1, 2)],
+        }).to_stata(first, write_index=False, version=118, convert_dates={"day": "td"})
+        pd.DataFrame({
+            "year": [2020, 2025, 2020],
+            "share": [1.5, 2.5, 3.5],
+            "day": [datetime(2020, 1, 2), datetime(2021, 6, 15), datetime(2020, 1, 2)],
+        }).to_stata(second, write_index=False, version=118, convert_dates={"day": "td"}, data_label="Survey 2025")
+
+        resource = create_with_upload(
+            first.read_bytes(), "survey.dta", url="http://data", package_id=factories.Dataset()["id"], format="DTA"
+        )
+        data["metadata"]["resource_id"] = resource["id"]
+        create_table(resource["id"], [
+            {"id": "year", "type": "int8", "tdtype": "integer", "tdpkreq": "pk", "tdmaximum": "2022"},
+            {"id": "share", "type": "numeric", "tdtype": "numeric", "tdpkreq": ""},
+            {"id": "day", "type": "date", "tdtype": "date", "tdpkreq": "pk"},
+        ], {"ignore_auth": True})
+
+        plugin, captured = capture_report_plugin()
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(second.read_bytes())), \
+                mock.patch.object(jobs, "PluginImplementations", return_value=[plugin]):
+            jobs.xloader_data_into_datastore_(data, {}, logging.getLogger(__name__))
+
+        assert stored_rows(resource["id"], ["year", "share", "day"]) == [(2020, Decimal("1.5"), date(2020, 1, 2))]
+        assert len(captured) == 1
+        res_dict, error_count, _raw, rows = captured[0]
+        assert res_dict["name"] == "Survey 2025"
+        assert error_count == 2
+        assert rows == [
+            {"row": "2", "column": "year", "value": "2025", "error": 'Above maximum: "2022"'},
+            {"row": "3", "column": "year, day", "value": "2020, 2020-01-02", "error": "Duplicate primary key"},
+        ]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckan.plugins", "xloader datastore tabledesigner")
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_dta_multi_chunk_preserves_row_numbers(self, data, create_with_upload, tmp_path, monkeypatch):
+        from ckanext.tabledesigner.datastore import create_table
+
+        first, second = tmp_path / "first.dta", tmp_path / "second.dta"
+        pd.DataFrame({"year": [2020]}).to_stata(first, write_index=False, version=118)
+        pd.DataFrame({"year": [2020, 2030, 2021, 2040]}).to_stata(second, write_index=False, version=118)
+
+        resource = create_with_upload(
+            first.read_bytes(), "survey.dta", url="http://data", package_id=factories.Dataset()["id"], format="DTA"
+        )
+        data["metadata"]["resource_id"] = resource["id"]
+        create_table(resource["id"], [
+            {"id": "year", "type": "int8", "tdtype": "integer", "tdpkreq": "", "tdmaximum": "2022"},
+        ], {"ignore_auth": True})
+        monkeypatch.setattr(stata, "CHUNK_ROWS", 2)
+
+        plugin, captured = capture_report_plugin()
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(second.read_bytes())), \
+                mock.patch.object(jobs, "PluginImplementations", return_value=[plugin]):
+            jobs.xloader_data_into_datastore_(data, {}, logging.getLogger(__name__))
+
+        assert stored_rows(resource["id"], ["year"]) == [(2020,), (2021,)]
+        assert [(r["row"], r["column"], r["value"]) for r in captured[0][3]] == [
+            ("2", "year", "2030"),
+            ("4", "year", "2040"),
+        ]
 
     @needs_table_designer
     @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
     @pytest.mark.parametrize("url_type, content, error, reported", [
         ("upload", b"x,z\n7,8\n", "Missing from the file: y. Not in the table: z.", True),
         ("upload", b"x,x\n7,8\n", "The file repeats columns: x.", True),
-        ("upload", b"x,y\n7,8\n9,ten\n", "Could not load rows 1 to 2", True),
-        ("tabledesigner-ro", b"x,y\n7,8\n9,ten\n", "Could not load rows 1 to 2", False),
-    ], ids=["new file with other columns", "new file repeating a column", "new file with a bad row",
-            "reloaded file with a bad row"])
+        ("tabledesigner-ro", b"x,z\n7,8\n", "Missing from the file: y. Not in the table: z.", False),
+    ], ids=["new file with other columns", "new file repeating a column",
+            "reloaded file with other columns"])
     def test_a_refused_file_is_reported_only_when_it_is_new(self, cli, data, url_type, content, error, reported):
         self.enqueue(jobs.xloader_data_into_datastore, [data])
         with mock.patch("ckanext.xloader.jobs.get_response", get_response):
@@ -782,3 +1144,61 @@ class TestSetResourceMetadata(object):
         assert resource["datastore_contains_all_records_of_source_file"]
         assert resource["datastore_active"]
         assert resource["ckan_url"] == "http://www.ckan.org/"
+
+
+class TestValidationErrorFormatting(object):
+    def test_format_row_errors_branches(self):
+        col_types = {"label": "text", "age": "bigint", "code": "text"}
+
+        assert _format_row_errors(
+            3, {"code": "A", "age": "150"}, "P0001", 'TAB-DELIMITED\tcode\tBad code\tage\tAbove maximum: "100"', col_types, []
+        ) == [
+            {"row": 3, "column": "code", "value": "A", "error": "Bad code"},
+            {"row": 3, "column": "age", "value": "150", "error": 'Above maximum: "100"'},
+        ]
+
+        assert _format_row_errors(
+            4, {"code": "A", "age": "10"}, "23505", "duplicate key value violates unique constraint", col_types, ["code"]
+        ) == [{"row": 4, "column": "code", "value": "A", "error": "Duplicate primary key"}]
+
+        assert _format_row_errors(
+            4, {"code": "A", "age": "10"}, "23505", "duplicate key value", col_types, []
+        ) == [{"row": 4, "column": "", "value": "", "error": "duplicate key value"}]
+
+        # Prefers non-text column when both text and bigint carry the same invalid string.
+        assert _format_row_errors(
+            5, {"label": "oops", "age": "oops"}, "22P02", 'invalid input syntax for type bigint: "oops"', col_types, []
+        ) == [{"row": 5, "column": "age", "value": "oops", "error": 'invalid input syntax for type bigint: "oops"'}]
+
+        # Matches Postgres `value "..."` syntax (e.g. out-of-range numeric) and unknown SQLSTATE fallback.
+        assert _format_row_errors(
+            6, {"age": "999999999999999999999"}, "22003", 'value "999999999999999999999" is out of range for type bigint', col_types, []
+        ) == [{"row": 6, "column": "age", "value": "999999999999999999999", "error": 'value "999999999999999999999" is out of range for type bigint'}]
+
+        assert _format_row_errors(
+            7, {"age": "1"}, "23514", "new row violates check constraint", col_types, []
+        ) == [{"row": 7, "column": "", "value": "", "error": "new row violates check constraint"}]
+
+    def test_report_writer_escapes_excel_formulas_and_cleans_up_on_error(self):
+        with ValidationReportWriter() as writer:
+            writer.write({"row": 2, "column": "note", "value": "=SUM(A1:A2)", "error": "Bad"})
+            writer.write({"row": 3, "column": "note", "value": "+cmd|' /C calc'!A0", "error": "Bad"})
+            writer.write({"row": 4, "column": "note", "value": "@foo", "error": "Bad"})
+            writer.write({"row": 5, "column": "age", "value": "-5", "error": 'Below minimum: "0"'})
+            writer.write({"row": 6, "column": "share", "value": "-12.5", "error": 'Below minimum: "0"'})
+            path = writer.finish()
+            with open(path, encoding="utf-8-sig", newline="") as report:
+                rows = list(csv.DictReader(report))
+
+        assert not os.path.exists(path)
+        assert [row["value"] for row in rows] == ["'=SUM(A1:A2)", "'+cmd|' /C calc'!A0", "'@foo", "-5", "-12.5"]
+
+        leaked_path = None
+        with pytest.raises(RuntimeError, match="boom"):
+            with ValidationReportWriter() as writer:
+                writer.write({"row": 2, "column": "x", "value": "bad", "error": "err"})
+                leaked_path = writer.path
+                assert os.path.exists(leaked_path)
+                raise RuntimeError("boom")
+        assert leaked_path is not None
+        assert not os.path.exists(leaked_path)

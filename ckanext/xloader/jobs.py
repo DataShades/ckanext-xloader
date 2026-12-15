@@ -32,6 +32,7 @@ from .utils import (
     READ_ONLY_URL_TYPE, cleanup_temp_file, datastore_resource_exists, set_resource_metadata, modify_input_url,
     uploads_as_read_only_tables,
 )
+from .validation_errors import ValidationReportWriter
 
 
 from ckan.lib.api_token import get_user_from_token
@@ -365,6 +366,7 @@ def xloader_data_into_datastore_(input, job_dict, logger):
             logger.warning('Loading excerpt for this format not supported.')
             logger.error('Loading file raised an error: %s', e)
             raise JobError('Loading file raised an error: {}'.format(e))
+        _notify_validation_report(resource, None, 0, logger)
     finally:
         cleanup_temp_file(tmp_file)
 
@@ -386,6 +388,8 @@ def _load_read_only_table(filepath, file_format, resource, data, logger):
 
     An existing table keeps its columns and table designer settings,
     and a file whose columns differ from them is refused.
+    Rows that break column types, constraints or table designer rules are skipped
+    and collected into a validation error report passed to IXloader plugins.
     When the job asks for it (`make_table_again`), a table made before read-only tables
     is made again from the file, and keeps its column labels and descriptions.
     The resource's data timestamp becomes the loaded file's, or none.
@@ -400,30 +404,46 @@ def _load_read_only_table(filepath, file_format, resource, data, logger):
     if data.get('make_table_again') and _made_before_read_only_tables(resource, fields):
         old_fields, fields = fields, None
     existing = fields is not None
-    try:
-        _check_columns(fields, source.columns)
-        if not existing:
-            fields = _with_descriptions(source.fields(), old_fields)
-        if read_only:
-            update_resource(dict(read_only, id=resource['id']), patch_only=True)
-        if not existing:
-            loader.create_empty_table(resource['id'], fields, logger)
-        loader.replace_rows(resource['id'], source.rows(fields), logger)
-    except JobError:
-        if read_only and existing:
-            _notify_refused_upload(resource)
-        raise
+    with ValidationReportWriter() as report:
+        try:
+            _check_columns(fields, source.columns)
+            if not existing:
+                fields = _with_descriptions(source.fields(), old_fields)
+            if read_only:
+                update_resource(dict(read_only, id=resource['id']), patch_only=True)
+            if not existing:
+                loader.create_empty_table(resource['id'], fields, logger)
+            result = loader.replace_rows(resource['id'], source.rows(fields), logger, on_error=report.write)
+        except JobError:
+            if read_only and existing:
+                _notify_refused_upload(resource)
+            raise
 
-    loader.calculate_record_count(resource_id=resource['id'], logger=logger)
-    cleared = {'data_timestamp': None} if resource.get('data_timestamp') else {}
-    update_resource(dict(
-        cleared,
-        **source.details,
-        id=resource['id'],
-        hash=resource['hash'],
-        datastore_active=True,
-        datastore_contains_all_records_of_source_file=data.get('datastore_contains_all_records_of_source_file', True),
-    ), patch_only=True)
+        report_path = report.finish()
+        has_errors = result['errors_count'] > 0
+        if has_errors:
+            logger.warning(
+                'Loaded %s %s; skipped %s %s (%s validation %s)',
+                result['rows_loaded'],
+                'row' if result['rows_loaded'] == 1 else 'rows',
+                result['rows_failed'],
+                'row' if result['rows_failed'] == 1 else 'rows',
+                result['errors_count'],
+                'error' if result['errors_count'] == 1 else 'errors',
+            )
+
+        loader.calculate_record_count(resource_id=resource['id'], logger=logger)
+        cleared = {'data_timestamp': None} if resource.get('data_timestamp') else {}
+        contains_all = data.get('datastore_contains_all_records_of_source_file', True) and not has_errors
+        update_resource(dict(
+            cleared,
+            **source.details,
+            id=resource['id'],
+            hash=resource['hash'],
+            datastore_active=True,
+            datastore_contains_all_records_of_source_file=contains_all,
+        ), patch_only=True)
+        _notify_validation_report(dict(resource, **source.details), report_path, result['errors_count'], logger)
     logger.info('Loaded the file into its read-only table')
 
 
@@ -509,6 +529,21 @@ def _notify_refused_upload(resource):
         except Exception:
             model.Session.rollback()
             log.exception('%s could not handle the refused file of resource %s', plugin.name, resource['id'])
+
+
+def _notify_validation_report(resource, report_path, error_count, logger):
+    '''Tells the IXloader plugins about the validation error report of a loaded read-only table.
+
+    ``report_path`` is ``None`` and ``error_count`` is 0 when the load had no validation errors,
+    so plugins can remove any previous report attached to the resource.
+    '''
+    for plugin in PluginImplementations(IXloader):
+        try:
+            plugin.save_validation_report(resource, report_path, error_count)
+        except Exception as e:
+            model.Session.rollback()
+            log.exception('%s could not save validation report for resource %s', plugin.name, resource['id'])
+            logger.warning('Could not save validation error report: %s', e)
 
 
 def _sends_api_token(resource):

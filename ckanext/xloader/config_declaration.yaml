@@ -50,7 +50,9 @@ groups:
             CSV column types instead of loading every column as text, and a .dta file gives
             its columns. Later files keep the table and its table designer settings, and a
             file with other columns is refused. pandas reads the rows in batches, loaded in
-            one transaction, so a row the table refuses keeps the old rows. .dta joins the
+            one transaction: clean batches use fast COPY FROM, while batches with invalid
+            rows still load valid rows and pass a validation error report CSV to
+            IXloader.save_validation_report. .dta joins the
             default formats, and gives the resource its label, notes and timestamp as name,
             description and data_timestamp. The site must serve the uploaded file of
             `tabledesigner-ro` resources, as CKAN does it only for `upload`.
