@@ -50,11 +50,31 @@ class IXloader(Interface):
 
     def after_refused_upload(self, resource_dict):
         """ Called when the existing read-only table of a resource refuses
-        a newly attached file, because of its columns or one of its rows.
+        a newly attached file, because of its columns or structure.
         The table keeps its rows.
 
         :param resource_dict: the resource with the refused file attached.
         :type resource_dict: dict
+        """
+        pass
+
+    def save_validation_report(self, resource_dict, report_path, error_count):
+        """ Called after a successful load so a plugin can attach the validation
+        error report CSV to the resource, or remove any previous report when
+        ``error_count`` is 0 (``report_path`` is ``None``). Also called with
+        ``(resource_dict, None, 0)`` after non-read-only loads to clear any
+        stale report.
+
+        The temporary file at ``report_path`` is deleted as soon as this hook
+        returns, so plugins must read or copy it synchronously.
+
+        :param resource_dict: the resource whose data was loaded.
+        :type resource_dict: dict
+        :param report_path: path to the temporary CSV file with validation
+            errors, or ``None`` when no validation errors occurred.
+        :type report_path: str or None
+        :param error_count: number of validation errors collected.
+        :type error_count: int
         """
         pass
 

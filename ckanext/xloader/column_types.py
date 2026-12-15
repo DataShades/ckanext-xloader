@@ -41,13 +41,15 @@ def add_table_designer_types(fields: list[dict[str, Any]]) -> None:
 @dataclass
 class CsvLayout:
     """How to read a CSV file: its encoding and delimiter, the place of its header among the rows
-    with values, its number of header cells, and the positions of the ones with a name."""
+    with values, its number of header cells, the positions of the ones with a name, and whether
+    spaces after the delimiter were ignored when locating the header."""
 
     encoding: str
     delimiter: str
     header_row: int
     width: int
     named: list[int]
+    skip_initial_space: bool = False
 
 
 def _decode_as_fallback(error: UnicodeDecodeError) -> tuple[str, int]:
@@ -108,20 +110,37 @@ def _read_chunks(filepath: str, layout: CsvLayout) -> Iterator[pd.DataFrame]:
         dtype=str,
         keep_default_na=False,
         na_values=[""],
+        skip_blank_lines=False,
         low_memory=True,
         chunksize=CHUNK_ROWS,
     ) as chunks:
         try:
             for chunk in chunks:
-                chunk = chunk.dropna(how="all")
-                skipped = min(to_skip, len(chunk))
-                chunk, to_skip = chunk.iloc[skipped:], to_skip - skipped
+                if to_skip:
+                    chunk = chunk[~_is_header_blank(chunk, layout.skip_initial_space)]
+                    skipped = min(to_skip, len(chunk))
+                    chunk, to_skip = chunk.iloc[skipped:], to_skip - skipped
+                    if to_skip or chunk.empty:
+                        continue
+                chunk = chunk[~_is_whitespace_only(chunk)]
+                if chunk.empty:
+                    continue
                 filled = [index for index in unnamed if chunk[index].notna().any()]
                 if filled:
                     raise LoaderError("Column {} has values but no name in the header".format(filled[0] + 1))
                 yield chunk[layout.named]
         except pd.errors.ParserError as e:
             raise LoaderError("Could not read the CSV file: {}".format(e))
+
+
+def _is_header_blank(chunk: pd.DataFrame, skip_initial_space: bool) -> pd.Series:
+    if skip_initial_space:
+        return chunk.apply(lambda col: col.fillna("").str.lstrip(" ") == "").all(axis=1)
+    return chunk.isna().all(axis=1)
+
+
+def _is_whitespace_only(chunk: pd.DataFrame) -> pd.Series:
+    return chunk.apply(lambda col: col.fillna("").str.strip() == "").all(axis=1)
 
 
 def _type(values: pd.Series) -> str:

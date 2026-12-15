@@ -25,6 +25,7 @@ from .interfaces import IXloader
 from .job_exceptions import FileCouldNotBeLoadedError, LoaderError
 from .parser import CSV_SAMPLE_LINES, TypeConverter
 from .utils import cleanup_temp_file, datastore_resource_exists, headers_guess, uploads_as_read_only_tables, type_guess
+from .validation_errors import ChunkErrorCollector
 
 
 def _notify_datastore_before_update(resource_id, existing_fields, new_headers):
@@ -311,8 +312,13 @@ def _column_names(headers):
 def _csv_layout(headers, header_offset, stream):
     '''How pandas reads the CSV file of these headers.'''
     return CsvLayout(
-        stream.encoding, stream.dialect.get('delimiter') or ',', header_offset, len(headers),
-        [index for index, header in enumerate(headers) if header and header.strip()])
+        stream.encoding,
+        stream.dialect.get('delimiter') or ',',
+        header_offset,
+        len(headers),
+        [index for index, header in enumerate(headers) if header and header.strip()],
+        bool(stream.dialect.get('skipInitialSpace', False)),
+    )
 
 
 class CsvFile:
@@ -788,11 +794,17 @@ def create_empty_table(resource_id, fields, logger):
                           .format(str(e)))
 
 
-def replace_rows(resource_id, chunks, logger):
+_VALIDATION_PG_ERRORS = (psycopg2.DataError, psycopg2.IntegrityError, RaiseException)
+
+
+def replace_rows(resource_id, chunks, logger, on_error=None):
     '''Replaces the rows of a table with those of the pandas chunks, in one transaction.
 
-    Readers see the old rows until the load ends. A row that the column types or the
-    table designer rules refuse stops the load, and the old rows stay.
+    Readers see the old rows until the load ends. Clean chunks take the fast
+    COPY FROM path. When a chunk hits a data, constraint or Table Designer
+    trigger error, only that chunk falls back to ``ChunkErrorCollector`` so
+    valid rows are still inserted and every failing row is reported through
+    ``on_error``.
     '''
     table = identifier(resource_id)
     engine = get_write_engine()
@@ -802,29 +814,51 @@ def replace_rows(resource_id, chunks, logger):
             sa.text("SELECT pg_get_serial_sequence(:table, '_id')"), {'table': table}).scalar()
         connection.execute(sa.text('ALTER SEQUENCE {} RESTART'.format(sequence)))
         loaded = 0
+        failed = 0
+        errors_count = 0
+        error_collector = ChunkErrorCollector(resource_id)
         with connection.connection.cursor() as cursor:
             for chunk in chunks:
-                rows = io.StringIO()
-                chunk.to_csv(rows, header=False, index=False)
-                rows.seek(0)
+                if chunk.empty:
+                    continue
+                rows_csv = _chunk_to_csv(chunk)
                 columns = ', '.join(identifier(column) for column in chunk.columns)
+                cursor.execute('SAVEPOINT xloader_chunk')
                 try:
-                    cursor.copy_expert('COPY {} ({}) FROM STDIN WITH (FORMAT csv, FORCE_NULL ({}))'.format(
-                        table, columns, columns), rows)
-                except (psycopg2.DataError, psycopg2.IntegrityError, RaiseException) as e:
-                    raise LoaderError('Could not load rows {} to {}: {}'.format(
-                        loaded + 1, loaded + len(chunk), _copy_error(e)))
-                loaded += len(chunk)
+                    cursor.copy_expert(
+                        'COPY {} ({}) FROM STDIN WITH (FORMAT csv, FORCE_NULL ({}))'.format(
+                            table, columns, columns),
+                        io.StringIO(rows_csv),
+                    )
+                    cursor.execute('RELEASE SAVEPOINT xloader_chunk')
+                    loaded += len(chunk)
+                except _VALIDATION_PG_ERRORS:
+                    cursor.execute('ROLLBACK TO SAVEPOINT xloader_chunk')
+                    cursor.execute('RELEASE SAVEPOINT xloader_chunk')
+                    try:
+                        chunk_loaded, chunk_failed, chunk_errors = error_collector.insert_chunk(
+                            cursor, chunk, rows_csv
+                        )
+                    except _VALIDATION_PG_ERRORS as e:
+                        raise LoaderError('Error during the load into PostgreSQL: {}'.format(e))
+                    loaded += chunk_loaded
+                    failed += chunk_failed
+                    for error in chunk_errors:
+                        errors_count += 1
+                        if on_error is not None:
+                            on_error(error)
                 logger.info('Loaded %s rows', loaded)
+    return {
+        'rows_loaded': loaded,
+        'rows_failed': failed,
+        'errors_count': errors_count,
+    }
 
 
-def _copy_error(error):
-    '''The error of a COPY, with each broken table designer rule as "column: problem".'''
-    message = error.diag.message_primary or ''
-    if not message.startswith('TAB-DELIMITED\t'):
-        return str(error)
-    parts = iter(message.split('\t')[1:])
-    return '; '.join('{}: {}'.format(column, problem) for column, problem in zip(parts, parts))
+def _chunk_to_csv(chunk):
+    rows = io.StringIO()
+    chunk.to_csv(rows, header=False, index=False)
+    return rows.getvalue()
 
 
 def delete_datastore_resource(resource_id):

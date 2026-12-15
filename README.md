@@ -250,8 +250,10 @@ Uploaded CSV and Stata .dta files become read-only table designer tables
 CSV column types instead of loading every column as text, and a .dta file gives
 its columns. Later files keep the table and its table designer settings, and a
 file with other or repeated columns is refused. pandas reads the rows in
-batches, loaded in one transaction, so a row the table refuses keeps the old
-rows. When a newly attached file is refused, `IXloader.after_refused_upload`
+batches, loaded in one transaction: clean batches use fast COPY FROM, while a
+batch with invalid rows loads its valid rows and collects row errors into a
+validation report CSV passed to `IXloader.save_validation_report`. When a newly
+attached file is refused, `IXloader.after_refused_upload`
 lets a plugin handle it. .dta joins the default formats, and gives the resource
 its label, notes and timestamp as name, description and data_timestamp; a file
 without a timestamp clears the resource's. The site must serve the uploaded
