@@ -22,15 +22,15 @@ import sqlalchemy as sa
 from ckan import model
 from ckan.lib.jobs import DEFAULT_QUEUE_NAME
 from ckan.plugins import PluginImplementations, plugin_loaded
-from ckan.plugins.toolkit import get_action, asbool, enqueue_job, ObjectNotFound, config, h
+from ckan.plugins.toolkit import get_action, asbool, enqueue_job, ObjectNotFound, config
 from ckanext.datastore.helpers import is_valid_field_name
 
 from . import db, loader, stata
 from .interfaces import IXloader
 from .job_exceptions import JobError, HTTPError, DataTooBigError, FileCouldNotBeLoadedError, LoaderError, XLoaderTimeoutError
 from .utils import (
-    READ_ONLY_URL_TYPE, cleanup_temp_file, datastore_resource_exists, set_resource_metadata, modify_input_url,
-    uploads_as_read_only_tables,
+    READ_ONLY_URL_TYPE, cleanup_temp_file, datastore_resource_exists, is_datastore_managed, set_resource_metadata,
+    modify_input_url, uploads_as_read_only_tables,
 )
 from .validation_errors import ValidationReportWriter
 
@@ -259,14 +259,7 @@ def xloader_data_into_datastore_(input, job_dict, logger):
         .format(dataset['name'], resource['id'])
     logger.info('Express Load starting: %s', resource_ckan_url)
 
-    # check if the resource url_type is a datastore
-    if hasattr(h, "datastore_rw_resource_url_types"):
-        datastore_rw_resource_url_types = h.datastore_rw_resource_url_types()
-    else:
-        # fallback for 2.10.x or older.
-        datastore_rw_resource_url_types = ['datastore']
-
-    if resource.get('url_type') in datastore_rw_resource_url_types:
+    if is_datastore_managed(resource):
         logger.info('Ignoring resource - R/W DataStore resources are '
                     'managed with the Datastore API')
         return

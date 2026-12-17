@@ -44,6 +44,46 @@ def test_get_queued_resource_ids_uses_job_payload():
         assert action._get_queued_resource_ids() == [resource_id]
 
 
+@pytest.mark.skipif(
+    not toolkit.check_ckan_version(min_version="2.11"),
+    reason="dynamic tables need Table Designer (CKAN 2.11+)",
+)
+@pytest.mark.usefixtures("clean_db", "with_plugins")
+@pytest.mark.ckan_config("ckan.plugins", "xloader datastore tabledesigner")
+@pytest.mark.ckan_config("ckanext.xloader.api_token", "test-token")
+@pytest.mark.parametrize("url_type", ["datastore", "tabledesigner"])
+def test_dynamic_table_is_never_submitted(url_type):
+    # its data changes through the DataStore, so there is no file to load
+    user = factories.User()
+    with mock.patch(
+        "ckanext.xloader.action.enqueue_job",
+        return_value=mock.MagicMock(id=123),
+    ) as enqueue_mock:
+        res = factories.Resource(
+            user=user, format="csv", url_type=url_type, last_modified="2100-01-01T00:00:00")
+        assert enqueue_mock.call_count == 0
+
+        # a job from before finishes, and last_modified is later than its start
+        helpers.call_action(
+            "task_status_update",
+            context={},
+            entity_id=res["id"],
+            entity_type="resource",
+            task_type="xloader",
+            key="xloader",
+            value="{}",
+            error="{}",
+            state="pending",
+        )
+        helpers.call_action(
+            "xloader_hook",
+            context=dict(user=user["name"]),
+            metadata={"resource_id": res["id"], "task_created": "2026-01-01T00:00:00"},
+            status="complete",
+        )
+        assert enqueue_mock.call_count == 0
+
+
 @pytest.mark.usefixtures("clean_db", "with_plugins")
 @pytest.mark.ckan_config("ckan.plugins", "datastore xloader")
 class TestAction(object):

@@ -57,6 +57,16 @@ def uploads_as_read_only_tables():
     return tk.asbool(tk.config.get("ckanext.xloader.uploads_as_read_only_tables"))
 
 
+def is_datastore_managed(resource):
+    """Whether the resource's data is changed through the DataStore API, so it has no file to load."""
+    if hasattr(tk.h, "datastore_rw_resource_url_types"):
+        url_types = tk.h.datastore_rw_resource_url_types()
+    else:
+        # fallback for 2.10.x or older.
+        url_types = ["datastore"]
+    return resource.get("url_type") in url_types
+
+
 def requires_successful_validation_report():
     return tk.asbool(tk.config.get('ckanext.xloader.validation.requires_successful_report', False))
 

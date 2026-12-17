@@ -5,7 +5,7 @@ import logging
 import ckan.plugins.toolkit as tk
 
 from ckanext.xloader.jobs import has_table_made_before_read_only_tables, xloader_data_into_datastore_
-from ckanext.xloader.utils import XLoaderFormats, get_xloader_user_apitoken
+from ckanext.xloader.utils import XLoaderFormats, get_xloader_user_apitoken, is_datastore_managed
 
 
 class XloaderCmd:
@@ -118,6 +118,11 @@ class XloaderCmd:
                   'means resource.url points to the datastore '
                   'already, so loading would be circular.'.format(
                       r=resource))
+            return
+        if is_datastore_managed(resource):
+            print(indentation
+                  + 'Skipping resource {r[id]} because its data is managed '
+                  'with the DataStore API'.format(r=resource))
             return
         dataset_ref = resource.get('package_name', resource['package_id'])
         print('{indent}{sync_style} /dataset/{dataset}/resource/{r[id]}\n'
