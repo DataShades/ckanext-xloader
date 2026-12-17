@@ -109,3 +109,19 @@ def test_submit_uploads_as_read_only_tables_continues_after_a_resource_error(cli
     assert result.exit_code == 1
     assert 'ERROR submitting resource "{}"'.format(first["id"]) in result.output
     assert "/resource/{}".format(second["id"]) in result.output
+
+
+@needs_table_designer
+@pytest.mark.usefixtures("clean_db", "with_plugins")
+@pytest.mark.ckan_config("ckan.plugins", "xloader datastore tabledesigner")
+@pytest.mark.ckan_config("ckanext.xloader.api_token", "token")
+@pytest.mark.parametrize("url_type", ["datastore", "tabledesigner"])
+def test_submit_skips_dynamic_tables(cli, url_type):
+    with mock.patch("ckanext.xloader.action.enqueue_job", return_value=mock.Mock(id="job")) as enqueue_job:
+        dynamic = factories.Resource(format="CSV", url_type=url_type)
+
+        result = cli.invoke(xloader, ["submit", dynamic["package_id"], "-y"])
+
+    assert result.exit_code == 0, result.output
+    assert "Skipping resource {}".format(dynamic["id"]) in result.output
+    assert enqueue_job.call_count == 0

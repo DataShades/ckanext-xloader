@@ -92,6 +92,9 @@ def xloader_submit(context, data_dict):
         })
     except p.toolkit.ObjectNotFound:
         return False
+    if utils.is_datastore_managed(resource_dict):
+        log.debug('Skipping resource %s: its data is managed with the DataStore API', res_id)
+        return False
     package_id = resource_dict.get('package_id')
     custom_queue = data_dict.pop('queue', jobs.get_default_queue_name(package_id))
 
