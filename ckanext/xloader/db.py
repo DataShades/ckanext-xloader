@@ -462,6 +462,49 @@ def _get_metadata(job_id):
     return metadata
 
 
+def set_job_metadata(job_id, key, value):
+    """Set a JSON metadata value of a job, replacing an existing one."""
+    job_id = six.text_type(job_id)
+    key = six.text_type(key)
+    value = six.text_type(json.dumps(value, ensure_ascii=False))
+    with ENGINE.begin() as conn:
+        conn.execute(
+            METADATA_TABLE.delete().where(
+                METADATA_TABLE.c.job_id == job_id,
+                METADATA_TABLE.c.key == key,
+            )
+        )
+        conn.execute(
+            METADATA_TABLE.insert().values(
+                job_id=job_id,
+                key=key,
+                value=value,
+                type='json',
+            )
+        )
+
+
+def get_last_progress(resource_id):
+    """Return the progress of the last completed job that loaded the resource, or None."""
+    resource = METADATA_TABLE.alias()
+    query = (
+        sqlalchemy.select(METADATA_TABLE.c.value)
+        .join(JOBS_TABLE, JOBS_TABLE.c.job_id == METADATA_TABLE.c.job_id)
+        .join(resource, resource.c.job_id == METADATA_TABLE.c.job_id)
+        .where(
+            METADATA_TABLE.c.key == 'progress',
+            JOBS_TABLE.c.status == 'complete',
+            resource.c.key == 'resource_id',
+            resource.c.value == resource_id,
+        )
+        .order_by(JOBS_TABLE.c.finished_timestamp.desc())
+        .limit(1)
+    )
+    with ENGINE.connect() as conn:
+        progress = conn.execute(query).scalar()
+    return json.loads(progress) if progress else None
+
+
 def _get_logs(job_id):
     """Return any logs for the given job_id from the logs table."""
     # Avoid SQLAlchemy "Unicode type received non-unicode bind param value"

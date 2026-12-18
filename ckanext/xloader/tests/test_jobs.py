@@ -1,10 +1,18 @@
 # encoding: utf-8
 
+import contextlib
 import csv
-import pytest
+import gzip
 import io
+import json
 import logging
 import os
+import tempfile
+import threading
+import time
+import zipfile
+
+import pytest
 
 from datetime import date, datetime
 from decimal import Decimal
@@ -14,16 +22,18 @@ import psycopg2
 import sqlalchemy as sa
 from requests import Response
 
+from ckan import model
 from ckan.cli.cli import ckan
 from ckan.plugins import toolkit
 from ckan.tests import helpers, factories
 
 from unittest import mock
 
-from ckanext.datastore.backend.postgres import get_read_engine
+from ckanext.datastore.backend.postgres import get_read_engine, get_write_engine
 from ckanext.xloader import column_types, db, jobs, stata
 from ckanext.xloader.validation_errors import ChunkErrorCollector, ValidationReportWriter, _format_row_errors
 from ckanext.xloader.job_exceptions import JobError
+from ckanext.xloader.progress import JobProgress
 
 
 _TEST_FILE_CONTENT = "x, y\n1,2\n2,4\n3,6\n4,8\n5,10"
@@ -80,6 +90,30 @@ def stored_rows(resource_id, columns):
     with get_read_engine().connect() as connection:
         return [tuple(row) for row in connection.execute(sa.text('SELECT {} FROM "{}" ORDER BY _id'.format(
             ", ".join('"{}"'.format(column) for column in columns), resource_id)))]
+
+
+def wait_for_turn_or(ended):
+    """Return once a load waits for the one that runs, or has ended without waiting."""
+    waiting = sa.text("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted")
+    for _ in range(100):
+        with get_write_engine().connect() as connection:
+            if ended.is_set() or connection.execute(waiting).scalar():
+                return
+        time.sleep(0.1)
+
+
+@contextlib.contextmanager
+def saved_progress():
+    """The progress snapshots saved while a job runs."""
+    saved = []
+    set_job_metadata = db.set_job_metadata
+
+    def record(job_id, key, value):
+        saved.append(dict(value))
+        set_job_metadata(job_id, key, value)
+
+    with mock.patch("ckanext.xloader.db.set_job_metadata", record):
+        yield saved
 
 
 def capture_report_plugin():
@@ -997,6 +1031,762 @@ class TestXLoaderJobs(helpers.FunctionalRQTestBase):
         ]
         assert stored_rows(data["metadata"]["resource_id"], ["x", "y"]) == [(1, 2), (2, 4), (3, 6), (4, 8), (5, 10)]
 
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_read_only_csv_load_records_progress(self, cli, data):
+        job = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", get_response):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        assert db.get_job(job.id)["metadata"]["progress"] == {
+            "phase": "complete",
+            "file_hash": mock.ANY,
+            "percent": 100,
+            "rows_loaded": 5,
+            "rows_skipped": 0,
+            "rows_total": None,
+            "errors_count": 0,
+            "first_errors": [],
+            "validation": True,
+        }
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_progress_is_saved_after_each_chunk(self, cli, data, monkeypatch):
+        monkeypatch.setattr(column_types, "CHUNK_ROWS", 2)
+        job = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with saved_progress() as saved, mock.patch("ckanext.xloader.jobs.get_response", get_response):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        loading = [progress for progress in saved if progress["phase"] == "loading"]
+        assert [progress["rows_loaded"] for progress in loading] == [0, 1, 3, 5]
+        assert [progress["percent"] for progress in loading] == [0, 99, 99, 99]
+        assert db.get_job(job.id)["metadata"]["progress"]["phase"] == "complete"
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_progress_saves_errors_after_the_first_chunk(self, cli, data, monkeypatch):
+        monkeypatch.setattr(column_types, "CHUNK_ROWS", 2)
+        self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", get_response):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        rows = b"x,y\n1,bad1\n2,4\n3,6\n"
+        job = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with saved_progress() as saved, mock.patch("ckanext.xloader.jobs.get_response", response_with(rows)):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        loading = [progress for progress in saved if progress["phase"] == "loading"]
+        assert loading[1]["rows_loaded"] == 0
+        assert loading[1]["errors_count"] == 1
+        assert loading[1]["first_errors"][0]["row"] == 2
+        assert loading[1]["first_errors"][0]["column"] == "y"
+        assert db.get_job(job.id)["metadata"]["progress"]["phase"] == "complete"
+
+    def test_standard_load_progress_has_no_percentage(self, cli, data):
+        job = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", get_response):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        progress = db.get_job(job.id)["metadata"]["progress"]
+        assert progress["phase"] == "complete"
+        assert progress["percent"] is None
+        assert progress["validation"] is False
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_progress_keeps_the_first_three_validation_errors(self, cli, data):
+        self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", get_response):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        rows = b"x,y\n" + b"".join(f"{index},bad{index}\n".encode() for index in range(1, 8))
+        job = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(rows)):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        progress = db.get_job(job.id)["metadata"]["progress"]
+        assert progress["phase"] == "complete"
+        assert progress["percent"] == 100
+        assert progress["rows_loaded"] == 0
+        assert progress["rows_skipped"] == 7
+        assert progress["errors_count"] == 7
+        assert [(error["row"], error["column"]) for error in progress["first_errors"]] == [
+            (2, "y"),
+            (3, "y"),
+            (4, "y"),
+        ]
+        assert all(set(error) == {"row", "column", "error"} for error in progress["first_errors"])
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_a_job_that_finds_the_same_file_keeps_the_last_result(self, cli, data, create_with_upload):
+        def load(resource_id, content):
+            data["metadata"].update(resource_id=resource_id, ignore_hash=False)
+            job = self.enqueue(jobs.xloader_data_into_datastore, [data])
+            with mock.patch("ckanext.xloader.jobs.get_response", response_with(content)):
+                cli.invoke(ckan, ["jobs", "worker", "--burst"])
+            return db.get_job(job.id)
+
+        resource_id = data["metadata"]["resource_id"]
+        other = create_with_upload("x\n7\n", "other.csv", url="http://data", package_id=factories.Dataset()["id"])
+        load(resource_id, b"x,y\n1,2\n2,4\n")
+        loaded = load(resource_id, b"x,y\n1,2\n2,bad\n3,6\n")["metadata"]["progress"]
+        load(other["id"], b"x\n7\n")
+
+        again = load(resource_id, b"x,y\n1,2\n2,bad\n3,6\n")
+
+        assert any("hasn't changed" in log["message"] for log in again["logs"])
+        assert (loaded["phase"], loaded["rows_loaded"], loaded["errors_count"]) == ("complete", 2, 1)
+        assert again["metadata"]["progress"] == loaded
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    @pytest.mark.parametrize("has_table", [False, True])
+    def test_the_file_of_a_newer_load_stays_in_the_table(self, data, has_table):
+        """Two workers: the newer load starts while the older one has read its file and not yet saved the rows."""
+        if has_table:
+            load_now(data, b"x,y\n0,0\n")
+        files = {"older": b"x,y\n1,2\n2,4\n", "newer": b"x,y\n5,6\n"}
+        newer_progress = JobProgress(None)
+        shown_while_waiting = []
+        older_has_read = threading.Event()
+        newer_ended = threading.Event()
+        check_columns = jobs._check_columns
+
+        def load(progress):
+            try:
+                jobs.xloader_data_into_datastore_(data, None, logging.getLogger(__name__), progress=progress)
+            finally:
+                model.Session.remove()
+
+        def load_newer():
+            try:
+                load(newer_progress)
+            finally:
+                newer_ended.set()
+
+        def pause_older(*args):
+            if threading.current_thread().name == "older":
+                older_has_read.set()
+                wait_for_turn_or(newer_ended)
+                shown_while_waiting.append(dict(newer_progress.data))
+            check_columns(*args)
+
+        def get_content(download_url, headers):
+            return response_with(files[threading.current_thread().name])(download_url, headers)
+
+        with mock.patch("ckanext.xloader.jobs.get_response", get_content), \
+                mock.patch("ckanext.xloader.jobs._check_columns", pause_older):
+            older = threading.Thread(target=load, args=(JobProgress(None),), name="older")
+            newer = threading.Thread(target=load_newer, name="newer")
+            older.start()
+            assert older_has_read.wait(20)
+            newer.start()
+            older.join(30)
+            newer.join(30)
+
+        assert stored_rows(data["metadata"]["resource_id"], ["x", "y"]) == [(5, 6)]
+        assert shown_while_waiting == [{}]
+
+    def test_a_job_does_not_keep_the_result_of_another_file(self, cli, data):
+        """The command line loads a file without a job, so no progress is saved for it."""
+        replaced, current = b"x,y\n1,2\n2,4\n", b"x,y\n5,6\n"
+        data["metadata"]["ignore_hash"] = False
+        self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(replaced)):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+        load_now(data, current)
+
+        job = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(current)):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        again = db.get_job(job.id)
+        assert any("hasn't changed" in log["message"] for log in again["logs"])
+        assert "progress" not in again["metadata"]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_progress_truncates_a_long_invalid_value(self, cli, data):
+        self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", get_response):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        bad = "9" * 5000
+        rows = f"x,y\n1,2\n2,{bad}\n3,6\n".encode()
+        job = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(rows)):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        progress = db.get_job(job.id)["metadata"]["progress"]
+        assert progress["phase"] == "complete"
+        assert progress["rows_loaded"] == 2
+        assert progress["errors_count"] == 1
+        error = progress["first_errors"][0]
+        assert set(error) == {"row", "column", "error"}
+        assert error["row"] == 3
+        assert error["column"] == "y"
+        assert len(error["error"]) == 200
+        assert bad not in error["error"]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_a_failed_progress_save_does_not_stop_the_load(self, cli, data):
+        job = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch(
+                "ckanext.xloader.db.set_job_metadata",
+                side_effect=sa.exc.OperationalError("SELECT 1", {}, Exception("jobs db down"))), \
+                mock.patch("ckanext.xloader.progress.log.warning") as warning, \
+                mock.patch("ckanext.xloader.jobs.get_response", get_response):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        assert warning.called
+        assert db.get_job(job.id)["status"] == "complete"
+        assert stored_rows(data["metadata"]["resource_id"], ["x", "y"]) == [
+            (1, 2), (2, 4), (3, 6), (4, 8), (5, 10)
+        ]
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    @pytest.mark.parametrize("suffix", ["gz", "zip"])
+    def test_read_only_compressed_csv_loads_and_records_progress(self, cli, data, create_with_upload, suffix):
+        content = b"x,y\n1,2\n2,4\n"
+        if suffix == "gz":
+            compressed = gzip.compress(content)
+        else:
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w") as archive:
+                archive.writestr("data.csv", content)
+            compressed = buffer.getvalue()
+        resource = create_with_upload(
+            compressed, f"data.csv.{suffix}", url="http://data",
+            package_id=factories.Dataset()["id"], format="CSV",
+        )
+        data["metadata"]["resource_id"] = resource["id"]
+        job = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(compressed)):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        assert stored_rows(resource["id"], ["x", "y"]) == [(1, 2), (2, 4)]
+        progress = db.get_job(job.id)["metadata"]["progress"]
+        assert progress["phase"] == "complete"
+        assert progress["rows_loaded"] == 2
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_retry_saves_the_new_job_id_on_the_task(self, cli, data):
+        first = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        helpers.call_action(
+            "task_status_update",
+            context={},
+            entity_id=data["metadata"]["resource_id"],
+            entity_type="resource",
+            task_type="xloader",
+            key="xloader",
+            value=json.dumps({"job_id": first.id, "submitted": "2026-12-01 10:00:00"}),
+            error="{}",
+            state="pending",
+        )
+        retried = []
+        enqueue_job = jobs.enqueue_job
+
+        def record_enqueue(*args, **kwargs):
+            job = enqueue_job(*args, **kwargs)
+            retried.append(job.id)
+            return job
+
+        downloads = []
+        saved = []
+
+        def fail_then_load(*args, **kwargs):
+            downloads.append(1)
+            if len(downloads) == 1:
+                raise jobs.XLoaderTimeoutError('Connection timed out after 30s')
+            tmp_file = tempfile.NamedTemporaryFile(mode='w+', delete=False, suffix='.csv')
+            tmp_file.write(_TEST_FILE_CONTENT)
+            tmp_file.flush()
+            return (tmp_file, 'd44fa65eda3675e11710682fdb5f1648')
+
+        def deliver(result_url, api_key, job_dict):
+            toolkit.get_action("xloader_hook")({"ignore_auth": True}, dict(job_dict))
+            task = helpers.call_action(
+                "task_status_show",
+                context={"ignore_auth": True},
+                entity_id=data["metadata"]["resource_id"],
+                task_type="xloader",
+                key="xloader",
+            )
+            saved.append((task["state"], json.loads(task["value"])["job_id"]))
+            return True
+
+        with mock.patch("ckanext.xloader.jobs.enqueue_job", record_enqueue), \
+                mock.patch("ckanext.xloader.jobs._download_resource_data", fail_then_load), \
+                mock.patch("ckanext.xloader.jobs.callback_xloader_hook", deliver):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        assert len(retried) == 1
+        assert retried[0] != first.id
+        assert saved[:3] == [("running", first.id), ("pending", retried[0]), ("running", retried[0])]
+        assert saved[-1] == ("complete", retried[0])
+        status = helpers.call_action("xloader_status", resource_id=data["metadata"]["resource_id"])
+        assert status["submitted"] == "2026-12-01 10:00:00"
+        assert db.get_job(retried[0])["metadata"]["progress"]["phase"] == "complete"
+
+    def test_a_file_replaced_before_its_load_starts_is_loaded_once(self, cli, data):
+        """A second load would find the same file, stop, and hide the result of the first one."""
+        task = {"entity_id": data["metadata"]["resource_id"], "task_type": "xloader", "key": "xloader"}
+        # submitted for an earlier file
+        data["metadata"]["task_created"] = "2000-01-01T00:00:00"
+        job = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        helpers.call_action(
+            "task_status_update", entity_type="resource", value=json.dumps({"job_id": job.id}), error="{}",
+            state="pending", **task)
+
+        def deliver(result_url, api_key, job_dict):
+            toolkit.get_action("xloader_hook")({"ignore_auth": True}, dict(job_dict))
+            return True
+
+        with mock.patch("ckanext.xloader.jobs.get_response", get_response), \
+                mock.patch("ckanext.xloader.jobs.callback_xloader_hook", deliver), \
+                mock.patch("ckanext.xloader.utils.get_xloader_user_apitoken", return_value="token"), \
+                mock.patch("ckanext.xloader.action.enqueue_job", return_value=mock.Mock(id="extra")) as enqueue_mock:
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        enqueue_mock.assert_not_called()
+        current = helpers.call_action("task_status_show", **task)
+        assert current["state"] == "complete"
+        assert json.loads(current["value"]) == {"job_id": job.id}
+
+    def test_a_load_keeps_the_date_of_a_file_replaced_meanwhile(self, cli, data):
+        resource_id = data["metadata"]["resource_id"]
+
+        def replace_file_while_loading(download_url, headers):
+            helpers.call_action("resource_patch", id=resource_id, last_modified="2100-01-01T00:00:00")
+            return get_response(download_url, headers)
+
+        self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", replace_file_while_loading), \
+                mock.patch("ckanext.xloader.jobs.callback_xloader_hook", return_value=True), \
+                mock.patch("ckanext.xloader.utils.get_xloader_user_apitoken", return_value="token"), \
+                mock.patch("ckanext.xloader.action.enqueue_job", return_value=mock.Mock(id="newer")):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        resource = helpers.call_action("resource_show", id=resource_id)
+        assert resource["datastore_active"]
+        assert resource["last_modified"] == "2100-01-01T00:00:00"
+
+    def test_a_replaced_file_stops_the_retries_of_the_older_load(self, cli, data):
+        """A retry would run after the newer load and hide its result."""
+        task = {
+            "entity_id": data["metadata"]["resource_id"],
+            "entity_type": "resource",
+            "task_type": "xloader",
+            "key": "xloader",
+            "error": "{}",
+        }
+        older = self.enqueue(jobs.xloader_data_into_datastore, [data])
+
+        def replace_file_then_fail(*args, **kwargs):
+            helpers.call_action(
+                "task_status_update", value=json.dumps({"job_id": "newer"}), state="pending", **task)
+            raise jobs.XLoaderTimeoutError('Connection timed out after 30s')
+
+        with mock.patch("ckanext.xloader.jobs._download_resource_data", replace_file_then_fail), \
+                mock.patch("ckanext.xloader.jobs.callback_xloader_hook", return_value=True), \
+                mock.patch("ckanext.xloader.jobs.enqueue_job") as enqueue_mock:
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        enqueue_mock.assert_not_called()
+        assert db.get_job(older.id)["status"] == "error"
+
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_a_file_replaced_during_a_load_keeps_its_own_waiting_job(self, cli, data, fails):
+        """The old file's result isn't shown for the new one, and the new file isn't queued twice."""
+        task = {
+            "entity_id": data["metadata"]["resource_id"],
+            "entity_type": "resource",
+            "task_type": "xloader",
+            "key": "xloader",
+            "error": "{}",
+            "state": "pending",
+        }
+        # the file is newer than the first job
+        data["metadata"]["task_created"] = "2000-01-01T00:00:00"
+        first = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        helpers.call_action("task_status_update", value=json.dumps({"job_id": first.id}), **task)
+
+        def replace_file_while_loading(download_url, headers):
+            current = helpers.call_action(
+                "task_status_show", entity_id=task["entity_id"], task_type="xloader", key="xloader")
+            assert current["state"] == "running"
+            helpers.call_action(
+                "task_status_update", id=current["id"], value=json.dumps({"job_id": "newer"}), **task)
+            if fails:
+                raise JobError("Bad file")
+            return get_response(download_url, headers)
+
+        def deliver(result_url, api_key, job_dict):
+            toolkit.get_action("xloader_hook")({"ignore_auth": True}, dict(job_dict))
+            return True
+
+        with mock.patch("ckanext.xloader.jobs.get_response", replace_file_while_loading), \
+                mock.patch("ckanext.xloader.jobs.callback_xloader_hook", deliver), \
+                mock.patch("ckanext.xloader.utils.get_xloader_user_apitoken", return_value="token"), \
+                mock.patch("ckanext.xloader.action.enqueue_job", return_value=mock.Mock(id="extra")) as enqueue_mock:
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        assert db.get_job(first.id)["status"] == ("error" if fails else "complete")
+        current = helpers.call_action(
+            "task_status_show", entity_id=task["entity_id"], task_type="xloader", key="xloader")
+        assert current["state"] == "pending"
+        assert json.loads(current["value"]) == {"job_id": "newer"}
+        enqueue_mock.assert_not_called()
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckan.plugins", "xloader datastore tabledesigner")
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_dta_progress_uses_header_rows_and_counts_failed_rows(
+        self, cli, data, create_with_upload, tmp_path, monkeypatch
+    ):
+        from ckanext.tabledesigner.datastore import create_table
+
+        monkeypatch.setattr(stata, "CHUNK_ROWS", 2)
+        first, second = tmp_path / "first.dta", tmp_path / "second.dta"
+        pd.DataFrame({"year": [2020]}).to_stata(first, write_index=False, version=118)
+        pd.DataFrame({"year": [2020, 2030, 2021, 2040]}).to_stata(second, write_index=False, version=118)
+        resource = create_with_upload(
+            first.read_bytes(), "survey.dta", url="http://data", package_id=factories.Dataset()["id"], format="DTA"
+        )
+        data["metadata"]["resource_id"] = resource["id"]
+        create_table(resource["id"], [
+            {"id": "year", "type": "int8", "tdtype": "integer", "tdpkreq": "", "tdmaximum": "2022"},
+        ], {"ignore_auth": True})
+
+        job = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with saved_progress() as saved, \
+                mock.patch("ckanext.xloader.jobs.get_response", response_with(second.read_bytes())):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        loading = [progress for progress in saved if progress["phase"] == "loading"]
+        assert [progress["percent"] for progress in loading] == [0, 50, 99]
+        progress = db.get_job(job.id)["metadata"]["progress"]
+        assert progress["phase"] == "complete"
+        assert progress["percent"] == 100
+        assert progress["rows_total"] == 4
+        assert progress["rows_loaded"] == 2
+        assert progress["errors_count"] == 2
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_superseded_ignore_hash_job_skips_reload_and_keeps_report(self, data):
+        resource_id = data["metadata"]["resource_id"]
+        helpers.call_action(
+            "task_status_update",
+            entity_id=resource_id,
+            entity_type="resource",
+            task_type="xloader",
+            key="xloader",
+            value=json.dumps({"job_id": "newer"}),
+            error="{}",
+            state="complete",
+        )
+        data["metadata"]["ignore_hash"] = True
+        plugin, captured = capture_report_plugin()
+
+        with mock.patch("ckanext.xloader.jobs.get_response") as download, \
+                mock.patch("ckanext.xloader.jobs.PluginImplementations", return_value=[plugin]):
+            jobs.xloader_data_into_datastore_(
+                data, {"job_id": "older", "metadata": data["metadata"]}, logging.getLogger(__name__)
+            )
+
+        download.assert_not_called()
+        assert captured == []
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_job_marks_complete_before_releasing_take_turn(self, cli, data):
+        real_take_turn = jobs.loader.take_turn
+        seen_before_release = {}
+        job = self.enqueue(jobs.xloader_data_into_datastore, [data])
+
+        @contextlib.contextmanager
+        def check_before_release(resource_id):
+            with real_take_turn(resource_id):
+                yield
+                record = db.get_job(job.id)
+                seen_before_release["status"] = record["status"]
+                seen_before_release["phase"] = record["metadata"]["progress"]["phase"]
+
+        with mock.patch("ckanext.xloader.jobs.loader.take_turn", check_before_release), \
+                mock.patch("ckanext.xloader.jobs.get_response", get_response):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        assert seen_before_release == {"status": "complete", "phase": "complete"}
+
+    def test_retry_aborts_when_hook_callback_fails(self, cli, data):
+        first = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        task_key = {"entity_id": data["metadata"]["resource_id"], "task_type": "xloader", "key": "xloader"}
+        helpers.call_action(
+            "task_status_update",
+            entity_type="resource",
+            value=json.dumps({"job_id": first.id, "submitted": "2026-12-01 10:00:00"}),
+            error="{}",
+            state="pending",
+            **task_key
+        )
+        callbacks = []
+
+        def fail_pending_hook(result_url, api_key, job_dict):
+            callbacks.append((job_dict.get("status"), job_dict.get("job_id"), job_dict.get("previous_job_id")))
+            if job_dict.get("status") == "pending":
+                return False
+            toolkit.get_action("xloader_hook")({"ignore_auth": True}, dict(job_dict))
+            return True
+
+        with mock.patch(
+            "ckanext.xloader.jobs._download_resource_data",
+            side_effect=jobs.XLoaderTimeoutError("Connection timed out after 30s"),
+        ), mock.patch("ckanext.xloader.jobs.callback_xloader_hook", fail_pending_hook), \
+                mock.patch("ckanext.xloader.jobs.enqueue_job") as enqueue_mock:
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        enqueue_mock.assert_not_called()
+        assert db.get_job(first.id)["status"] == "error"
+        assert callbacks[-1] == ("error", first.id, None)
+        task_status = helpers.call_action("task_status_show", **task_key)
+        assert task_status["state"] == "error"
+        assert json.loads(task_status["value"])["job_id"] == first.id
+
+    def test_retry_marks_task_errored_when_enqueue_raises(self, cli, data):
+        first = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        task_key = {"entity_id": data["metadata"]["resource_id"], "task_type": "xloader", "key": "xloader"}
+        helpers.call_action(
+            "task_status_update",
+            entity_type="resource",
+            value=json.dumps({"job_id": first.id, "submitted": "2026-12-01 10:00:00"}),
+            error="{}",
+            state="pending",
+            **task_key
+        )
+
+        def deliver(result_url, api_key, job_dict):
+            return bool(toolkit.get_action("xloader_hook")({"ignore_auth": True}, dict(job_dict)))
+
+        with mock.patch(
+            "ckanext.xloader.jobs._download_resource_data",
+            side_effect=jobs.XLoaderTimeoutError("Connection timed out after 30s"),
+        ), mock.patch("ckanext.xloader.jobs.callback_xloader_hook", deliver), \
+                mock.patch("ckanext.xloader.jobs.enqueue_job", side_effect=RuntimeError("redis down")):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        assert db.get_job(first.id)["status"] == "error"
+        task_status = helpers.call_action("task_status_show", **task_key)
+        assert task_status["state"] == "error"
+        assert task_status["error"] == "redis down"
+        assert json.loads(task_status["value"]) == {
+            "job_id": first.id,
+            "submitted": "2026-12-01 10:00:00",
+        }
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckan.plugins", "xloader datastore tabledesigner")
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_retry_enqueue_failure_keeps_progress_and_first_errors(
+        self, cli, data, create_with_upload
+    ):
+        from psycopg2 import errors as pg_errors
+        from ckanext.tabledesigner.datastore import create_table
+
+        resource = create_with_upload(
+            b"year\n2020\n2030\n2021\n2022\n",
+            "survey.csv",
+            url="http://data",
+            package_id=factories.Dataset()["id"],
+            format="CSV",
+        )
+        create_table(resource["id"], [
+            {"id": "year", "type": "int8", "tdtype": "integer", "tdpkreq": "", "tdmaximum": "2022"},
+        ], {"ignore_auth": True})
+        data["metadata"]["resource_id"] = resource["id"]
+        first = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        helpers.call_action(
+            "task_status_update",
+            entity_type="resource",
+            entity_id=resource["id"],
+            task_type="xloader",
+            key="xloader",
+            value=json.dumps({"job_id": first.id, "submitted": "2026-12-01 10:00:00"}),
+            error="{}",
+            state="pending",
+        )
+
+        def fail_after_first_error(resource_id, chunks, logger, on_error=None, on_progress=None):
+            if on_error:
+                on_error({"row": 3, "column": "year", "value": "2030", "error": "Above maximum: 2022"})
+            if on_progress:
+                on_progress(1, 1, 1)
+            raise pg_errors.DeadlockDetected("deadlock detected")
+
+        def deliver(result_url, api_key, job_dict):
+            return bool(toolkit.get_action("xloader_hook")({"ignore_auth": True}, dict(job_dict)))
+
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(b"year\n2020\n2030\n2021\n2022\n")), \
+                mock.patch("ckanext.xloader.jobs.loader.replace_rows", fail_after_first_error), \
+                mock.patch("ckanext.xloader.jobs.callback_xloader_hook", deliver), \
+                mock.patch("ckanext.xloader.jobs.enqueue_job", side_effect=RuntimeError("redis down")):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        status = helpers.call_action("xloader_status", resource_id=resource["id"])
+        assert status["status"] == "error"
+        assert status["job_id"] == first.id
+        assert status["error"] == "redis down"
+        progress = status["task_info"]["metadata"]["progress"]
+        assert progress["errors_count"] == 1
+        assert progress["first_errors"][0]["row"] == 3
+        assert progress["first_errors"][0]["column"] == "year"
+
+    def test_superseded_job_does_not_retry_after_separate_session_submit(self, cli, data):
+        from ckan import model
+        from ckanext.xloader import action as xloader_action
+
+        resource_id = data["metadata"]["resource_id"]
+        older = self.enqueue(jobs.xloader_data_into_datastore, [data])
+        xloader_action._save_pending_task(model, resource_id, older.id, "2026-12-01 10:00:00")
+
+        def submit_newer_in_separate_session_then_timeout(*args, **kwargs):
+            # Simulates a separate web process submitting a newer job while older holds a cached TaskStatus.
+            xloader_action._save_pending_task(model, resource_id, "newer", "2026-12-02 10:00:00")
+            raise jobs.XLoaderTimeoutError("Connection timed out after 30s")
+
+        def deliver(result_url, api_key, job_dict):
+            return bool(toolkit.get_action("xloader_hook")({"ignore_auth": True}, dict(job_dict)))
+
+        with mock.patch("ckanext.xloader.jobs._download_resource_data", submit_newer_in_separate_session_then_timeout), \
+                mock.patch("ckanext.xloader.jobs.callback_xloader_hook", deliver), \
+                mock.patch("ckanext.xloader.jobs.enqueue_job") as enqueue_mock:
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        enqueue_mock.assert_not_called()
+        assert db.get_job(older.id)["status"] == "error"
+        task_status = helpers.call_action(
+            "task_status_show", entity_id=resource_id, task_type="xloader", key="xloader"
+        )
+        assert task_status["state"] == "pending"
+        assert json.loads(task_status["value"])["job_id"] == "newer"
+
+    def test_callback_xloader_hook_returns_false_when_hook_rejects_stale_job(self):
+        fake_response = mock.MagicMock(status_code=200)
+        fake_response.json.return_value = {"success": True, "result": False}
+        with mock.patch("ckanext.xloader.jobs.requests.post", return_value=fake_response):
+            assert jobs.callback_xloader_hook(
+                "http://test.ckan.net/api/3/action/xloader_hook",
+                "token",
+                {"status": "pending", "job_id": "retry-1"},
+            ) is False
+
+        fake_response.json.return_value = {"success": True, "result": True}
+        with mock.patch("ckanext.xloader.jobs.requests.post", return_value=fake_response):
+            assert jobs.callback_xloader_hook(
+                "http://test.ckan.net/api/3/action/xloader_hook",
+                "token",
+                {"status": "pending", "job_id": "retry-1"},
+            ) is True
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckan.plugins", "xloader datastore tabledesigner")
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_replacing_file_while_analyzing_keeps_upload_url_type_for_newer_file(
+        self, cli, data, create_with_upload
+    ):
+        from ckanext.tabledesigner.datastore import create_table
+
+        resource = create_with_upload(
+            b"year\n2020\n", "first.csv", url="http://data", package_id=factories.Dataset()["id"], format="CSV"
+        )
+        helpers.call_action("resource_patch", id=resource["id"], last_modified="2026-12-01T10:00:00")
+        create_table(resource["id"], [
+            {"id": "year", "type": "int8", "tdtype": "integer", "tdpkreq": ""},
+        ], {"ignore_auth": True})
+        data["metadata"]["resource_id"] = resource["id"]
+
+        def replace_with_newer_upload(download_url, headers):
+            helpers.call_action(
+                "resource_patch",
+                id=resource["id"],
+                url_type="upload",
+                last_modified="2026-12-02T10:00:00",
+            )
+            return response_with(b"year\n2020\n")(download_url, headers)
+
+        self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", replace_with_newer_upload), \
+                mock.patch("ckanext.xloader.jobs.callback_xloader_hook", return_value=True):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        updated = helpers.call_action("resource_show", id=resource["id"])
+        assert updated["url_type"] == "upload"
+        assert updated["last_modified"] == "2026-12-02T10:00:00"
+
+    @needs_table_designer
+    @pytest.mark.ckan_config("ckan.plugins", "xloader datastore tabledesigner")
+    @pytest.mark.ckan_config("ckanext.xloader.uploads_as_read_only_tables", "true")
+    def test_replacing_file_during_first_load_leaves_newer_file_for_its_own_load(
+        self, cli, data, create_with_upload
+    ):
+        resource = create_with_upload(
+            b"a,b\n1,2\n", "first.csv", url="http://data", package_id=factories.Dataset()["id"], format="CSV"
+        )
+        helpers.call_action("resource_patch", id=resource["id"], last_modified="2026-12-01T10:00:00")
+        data["metadata"]["resource_id"] = resource["id"]
+
+        def replace_with_different_columns(download_url, headers):
+            helpers.call_action(
+                "resource_patch",
+                id=resource["id"],
+                url_type="upload",
+                last_modified="2026-12-02T10:00:00",
+            )
+            return response_with(b"a,b\n1,2\n")(download_url, headers)
+
+        self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", replace_with_different_columns), \
+                mock.patch("ckanext.xloader.jobs.callback_xloader_hook", return_value=True):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        after_first = helpers.call_action("resource_show", id=resource["id"])
+        assert after_first["url_type"] == "upload"
+        assert not after_first.get("datastore_active")
+        assert jobs._table_fields(resource["id"]) is None
+
+        # The newer upload now creates the table with its own columns and becomes tabledesigner-ro.
+        self.enqueue(jobs.xloader_data_into_datastore, [data])
+        with mock.patch("ckanext.xloader.jobs.get_response", response_with(b"x,y\n10,20\n")), \
+                mock.patch("ckanext.xloader.jobs.callback_xloader_hook", return_value=True):
+            cli.invoke(ckan, ["jobs", "worker", "--burst"])
+
+        after_second = helpers.call_action("resource_show", id=resource["id"])
+        assert after_second["url_type"] == "tabledesigner-ro"
+        assert after_second["datastore_active"] is True
+        info = helpers.call_action("datastore_info", id=resource["id"])
+        assert [(f["id"], f["type"]) for f in info["fields"]] == [("x", "int8"), ("y", "int8")]
+
+    def test_set_read_only_if_current_rolls_back_session_when_update_raises(self, create_with_upload):
+        from ckan import model
+
+        resource = create_with_upload(
+            b"a\n1\n", "first.csv", url="http://data", package_id=factories.Dataset()["id"], format="CSV"
+        )
+        helpers.call_action("resource_patch", id=resource["id"], last_modified="2026-12-01T10:00:00")
+        resource = helpers.call_action("resource_show", id=resource["id"])
+
+        with mock.patch("ckanext.xloader.jobs.update_resource", side_effect=RuntimeError("patch failed")), \
+                mock.patch.object(model.Session, "rollback", wraps=model.Session.rollback) as rollback:
+            with pytest.raises(RuntimeError, match="patch failed"):
+                jobs._set_read_only_if_current(resource, {"url_type": "tabledesigner-ro"})
+
+        assert rollback.called
+
     def test_xloader_ignore_hash(self, cli, data):
         self.enqueue(jobs.xloader_data_into_datastore, [data])
         with mock.patch("ckanext.xloader.jobs.get_response", get_response):
@@ -1109,7 +1899,8 @@ class TestXLoaderJobs(helpers.FunctionalRQTestBase):
 
         self.enqueue(jobs.xloader_data_into_datastore, [data])
 
-        with mock.patch("ckanext.xloader.jobs._download_resource_data", mock_download_with_error):
+        with mock.patch("ckanext.xloader.jobs._download_resource_data", mock_download_with_error), \
+                mock.patch("ckanext.xloader.jobs.callback_xloader_hook", return_value=True):
             stdout = cli.invoke(ckan, ["jobs", "worker", "--burst"]).output
 
             if should_retry:

@@ -5,6 +5,7 @@ import datetime
 import json
 import logging
 from typing import List, Union
+import uuid
 
 from ckan.lib.jobs import get_queue
 import ckan.lib.navl.dictization_functions
@@ -13,6 +14,8 @@ import ckan.plugins as p
 from ckan.plugins.toolkit import config, enqueue_job, get_or_bust
 from dateutil.parser import parse as parse_date
 from dateutil.parser import isoparse as parse_iso_date
+import sqlalchemy as sa
+from sqlalchemy.orm.util import identity_key
 
 import ckanext.xloader.schema
 
@@ -46,6 +49,136 @@ def _get_queued_resource_ids() -> List[Union[str, None]]:
             resource_ids.append(resource_id)
 
     return resource_ids
+
+
+def _expire_cached_task(model, task_id):
+    """Expire a cached TaskStatus in the shared session after a local-session commit."""
+    cached = model.Session.identity_map.get(identity_key(model.TaskStatus, (task_id,)))
+    if cached is not None:
+        model.Session.expire(cached)
+
+
+def _save_pending_task(model, res_id, job_id, submitted):
+    """Record the new pending job atomically so concurrent hooks cannot overwrite it."""
+    value = json.dumps({'job_id': job_id, 'submitted': submitted})
+    now = datetime.datetime.utcnow()
+    session = model.meta.create_local_session()
+    task_id = None
+    try:
+        task = (
+            session.query(model.TaskStatus)
+            .filter_by(entity_id=res_id, task_type='xloader', key='xloader')
+            .with_for_update()
+            .one_or_none()
+        )
+        if task is None:
+            task = model.TaskStatus(
+                entity_id=res_id,
+                entity_type='resource',
+                task_type='xloader',
+                key='xloader',
+            )
+            session.add(task)
+        task.state = 'pending'
+        task.value = value
+        task.error = '{}'
+        task.last_updated = now
+        try:
+            session.commit()
+        except sa.exc.IntegrityError:
+            session.rollback()
+            task = (
+                session.query(model.TaskStatus)
+                .filter_by(entity_id=res_id, task_type='xloader', key='xloader')
+                .with_for_update()
+                .one()
+            )
+            task.state = 'pending'
+            task.value = value
+            task.error = '{}'
+            task.last_updated = now
+            session.commit()
+        task_id = task.id
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+    if task_id is not None:
+        _expire_cached_task(model, task_id)
+
+
+def _reset_task_if_current(model, res_id, job_id):
+    """Reset the task to submitting after a failed enqueue only if no newer job replaced it."""
+    session = model.meta.create_local_session()
+    task_id = None
+    try:
+        task = (
+            session.query(model.TaskStatus)
+            .filter_by(entity_id=res_id, task_type='xloader', key='xloader')
+            .with_for_update()
+            .one_or_none()
+        )
+        if task is None or json.loads(task.value or '{}').get('job_id') != job_id:
+            return
+        task.state = 'submitting'
+        task.last_updated = datetime.datetime.utcnow()
+        task_id = task.id
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+    if task_id is not None:
+        _expire_cached_task(model, task_id)
+
+
+def _update_task_if_current(model, res_id, status, error, job_id, previous_job_id):
+    """Update the xloader task status atomically, ignoring stale jobs."""
+    session = model.meta.create_local_session()
+    task_id = None
+    try:
+        task = (
+            session.query(model.TaskStatus)
+            .filter_by(entity_id=res_id, task_type='xloader', key='xloader')
+            .with_for_update()
+            .one_or_none()
+        )
+        if task is None:
+            raise p.toolkit.ObjectNotFound
+
+        value = json.loads(task.value or '{}')
+        current_job_id = value.get('job_id')
+        allowed = (None, job_id)
+        if status in ('pending', 'error') and previous_job_id:
+            allowed = (None, previous_job_id, job_id)
+        if job_id and current_job_id not in allowed:
+            log.debug('Ignoring status %s of job %s: a newer one loads resource %s', status, job_id, res_id)
+            return False
+
+        task.state = status
+        task.last_updated = datetime.datetime.utcnow()
+        task.error = '{}' if error is None else error
+        if status in ('pending', 'running') and job_id:
+            value['job_id'] = job_id
+            task.value = json.dumps(value)
+        elif status == 'error' and previous_job_id and job_id:
+            value['job_id'] = job_id
+            task.value = json.dumps(value)
+        task_id = task.id
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+    if task_id is not None:
+        _expire_cached_task(model, task_id)
+    return True
 
 
 def xloader_submit(context, data_dict):
@@ -107,16 +240,6 @@ def xloader_submit(context, data_dict):
             return False
 
     # Check if this resource is already in the process of being xloadered
-    task = {
-        'entity_id': res_id,
-        'entity_type': 'resource',
-        'task_type': 'xloader',
-        'last_updated': str(datetime.datetime.utcnow()),
-        'state': 'submitting',
-        'key': 'xloader',
-        'value': '{}',
-        'error': '{}',
-    }
     try:
         existing_task = p.toolkit.get_action('task_status_show')(context, {
             'entity_id': res_id,
@@ -152,17 +275,12 @@ def xloader_submit(context, data_dict):
                 log.info('A pending task was found %s for this resource, so '
                          'skipping this duplicate task', existing_task['id'])
                 return False
-
-        task['id'] = existing_task['id']
     except p.toolkit.ObjectNotFound:
         pass
 
     model = context['model']
-
-    p.toolkit.get_action('task_status_update')(
-        {'session': model.meta.create_local_session(), 'ignore_auth': True},
-        task
-    )
+    job_id = str(uuid.uuid4())
+    submitted = str(datetime.datetime.utcnow())
 
     callback_url = p.toolkit.url_for(
         "api.action",
@@ -180,7 +298,7 @@ def xloader_submit(context, data_dict):
             'ckan_url': config['ckan.site_url'],
             'resource_id': res_id,
             'set_url_type': data_dict.get('set_url_type', False),
-            'task_created': task['last_updated'],
+            'task_created': submitted,
             'original_url': resource_dict.get('url'),
             'queue_name': custom_queue,
         }
@@ -195,32 +313,28 @@ def xloader_submit(context, data_dict):
         '3600' if utils.datastore_resource_exists(res_id) else '10800')
     log.debug("Timeout for XLoading resource %s is %s", res_id, timeout)
 
+    # record pending with the new job id before enqueueing, so a fast worker cannot be
+    # overwritten back to pending and an older job's end sees the new job id at once
+    # a retry changes the job id, but not when the upload was submitted
+    _save_pending_task(model, res_id, job_id, submitted)
+
     try:
         job = enqueue_job(
             jobs.xloader_data_into_datastore, [data], queue=custom_queue,
             title="xloader_submit: package: {} resource: {}".format(package_id, res_id),
-            rq_kwargs=dict(timeout=timeout, at_front=sync)
+            rq_kwargs=dict(job_id=job_id, timeout=timeout, at_front=sync)
         )
     except Exception:
         if sync:
             log.exception('Unable to xloader res_id=%s', res_id)
         else:
             log.exception('Unable to enqueue xloader res_id=%s', res_id)
+        _reset_task_if_current(model, res_id, job_id)
         return False
     log.debug('Enqueued xloader job=%s res_id=%s', job.id, res_id)
-    value = json.dumps({'job_id': job.id})
 
     if sync:
         log.debug('Pushed xloader sync mode job=%s res_id=%s to front of queue', job.id, res_id)
-
-    task['value'] = value
-    task['state'] = 'pending'
-    task['last_updated'] = str(datetime.datetime.utcnow())
-
-    p.toolkit.get_action('task_status_update')(
-        {'session': model.meta.create_local_session(), 'ignore_auth': True},
-        task
-    )
 
     return True
 
@@ -238,6 +352,9 @@ def xloader_hook(context, data_dict):
     :type status: string
     :param error: Error raised during job execution
     :type error: string
+    :param last_modified: The resource's last_modified as the job read it. A
+                   later one means a newer file, which is loaded again
+    :type last_modified: string
 
     NB here are other params which are in the equivalent object in
     ckan-service-provider (from job_status):
@@ -264,16 +381,6 @@ def xloader_hook(context, data_dict):
     # on the auth checks
     p.toolkit.check_access('xloader_submit', context, metadata)
 
-    task = p.toolkit.get_action('task_status_show')(context, {
-        'entity_id': res_id,
-        'task_type': 'xloader',
-        'key': 'xloader'
-    })
-
-    task['state'] = status
-    task['last_updated'] = str(datetime.datetime.utcnow())
-    task['error'] = data_dict.get('error')
-
     resubmit = False
 
     if status in ('complete', 'running_but_viewable'):
@@ -296,16 +403,16 @@ def xloader_hook(context, data_dict):
                 'create_datastore_views': True,
             })
 
-        # Check if the uploaded file has been modified in the meantime
-        if (resource_dict.get('last_modified')
-                and metadata.get('task_created')):
+        # Check if the uploaded file has been modified since the job read it
+        loaded = data_dict.get('last_modified') or metadata.get('task_created')
+        if resource_dict.get('last_modified') and loaded:
             try:
                 last_modified_datetime = parse_date(
                     resource_dict['last_modified'])
-                task_created_datetime = parse_date(metadata['task_created'])
-                if last_modified_datetime > task_created_datetime:
+                loaded_datetime = parse_date(loaded)
+                if last_modified_datetime > loaded_datetime:
                     log.debug('Uploaded file more recent: %s > %s',
-                              last_modified_datetime, task_created_datetime)
+                              last_modified_datetime, loaded_datetime)
                     resubmit = True
             except ValueError:
                 pass
@@ -317,14 +424,23 @@ def xloader_hook(context, data_dict):
                       resource_dict['url'], metadata['original_url'])
             resubmit = True
 
-    context['ignore_auth'] = True
-    p.toolkit.get_action('task_status_update')(context, task)
+    # lock and update only now: a newer job can be submitted while views are created
+    if not _update_task_if_current(
+        context['model'],
+        res_id,
+        status,
+        data_dict.get('error'),
+        data_dict.get('job_id'),
+        data_dict.get('previous_job_id'),
+    ):
+        return False
 
     if resubmit:
         log.debug('Resource %s has been modified, '
                   'resubmitting to DataPusher', res_id)
         p.toolkit.get_action('xloader_submit')(
             context, {'resource_id': res_id})
+    return True
 
 
 @side_effect_free
@@ -370,6 +486,7 @@ def xloader_status(context, data_dict):
     return {
         'status': task['state'],
         'job_id': job_id,
+        'submitted': value.get('submitted'),
         'job_url': url,
         'last_updated': task['last_updated'],
         'task_info': job_detail,

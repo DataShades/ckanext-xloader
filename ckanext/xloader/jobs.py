@@ -10,6 +10,7 @@ import datetime
 import os
 import traceback
 import sys
+import uuid
 from collections import Counter
 
 from psycopg2 import errors
@@ -28,6 +29,7 @@ from ckanext.datastore.helpers import is_valid_field_name
 from . import db, loader, stata
 from .interfaces import IXloader
 from .job_exceptions import JobError, HTTPError, DataTooBigError, FileCouldNotBeLoadedError, LoaderError, XLoaderTimeoutError
+from .progress import JobProgress
 from .utils import (
     READ_ONLY_URL_TYPE, cleanup_temp_file, datastore_resource_exists, is_datastore_managed, set_resource_metadata,
     modify_input_url, uploads_as_read_only_tables,
@@ -138,13 +140,14 @@ def xloader_data_into_datastore(input):
     # First flag that this task is running, to indicate the job is not
     # stillborn, for when xloader_submit is deciding whether another job would
     # be a duplicate or not
+    job_id = get_current_job().id
     job_dict = dict(metadata=input['metadata'],
-                    status='running')
+                    status='running',
+                    job_id=job_id)
     callback_xloader_hook(result_url=input['result_url'],
                           api_key=input['api_key'],
                           job_dict=job_dict)
 
-    job_id = get_current_job().id
     errored = False
 
     # Set-up logging to the db
@@ -159,12 +162,21 @@ def xloader_data_into_datastore(input):
     logger.setLevel(logging.DEBUG)
 
     db.init(config)
+    reported = False
     try:
         # Store details of the job in the db
         db.add_pending_job(job_id, **input)
-        xloader_data_into_datastore_(input, job_dict, logger)
-        job_dict['status'] = 'complete'
-        db.mark_job_as_completed(job_id, job_dict)
+        progress = JobProgress(job_id)
+
+        def finish():
+            progress.complete()
+            job_dict['status'] = 'complete'
+            db.mark_job_as_completed(job_id, job_dict)
+
+        xloader_data_into_datastore_(input, job_dict, logger, progress=progress, on_complete=finish)
+        if job_dict.get('status') != 'complete':
+            job_dict['status'] = 'complete'
+            db.mark_job_as_completed(job_id, job_dict)
     except sa.exc.IntegrityError as e:
         db.mark_job_as_errored(job_id, str(e))
         job_dict['status'] = 'error'
@@ -175,14 +187,16 @@ def xloader_data_into_datastore(input):
         error_state = {'errored': errored}
         retry = handle_retryable_error(e, input, job_id, job_dict, logger, error_state)
         if retry:
+            reported = True
             return None
         errored = error_state['errored']
     finally:
-        # job_dict is defined in xloader_hook's docstring
-        is_saved_ok = callback_xloader_hook(result_url=input['result_url'],
-                                            api_key=input['api_key'],
-                                            job_dict=job_dict)
-        errored = errored or not is_saved_ok
+        if not reported:
+            # job_dict is defined in xloader_hook's docstring
+            is_saved_ok = callback_xloader_hook(result_url=input['result_url'],
+                                                api_key=input['api_key'],
+                                                job_dict=job_dict)
+            errored = errored or not is_saved_ok
     return 'error' if errored else None
 
 
@@ -210,31 +224,70 @@ def handle_retryable_error(e, input, job_id, job_dict, logger, error_state):
     :returns: True if job was retried, None otherwise
     :rtype: bool or None
     """
+    tb = sys.exc_info()[2]
     if isinstance(e, RETRYABLE_ERRORS) and is_retryable_error(e):
         tries = job_dict['metadata'].get('tries', 0)
-        if tries < max_retries:
+        if tries < max_retries and _is_latest_job(job_id, job_dict['metadata']['resource_id']):
             tries = tries + 1
             log.info("Job %s failed due to temporary error [%s], retrying", job_id, e)
             logger.info("Job failed due to temporary error [%s], retrying", e)
-            job_dict['status'] = 'pending'
-            job_dict['metadata']['tries'] = tries
-            enqueue_job(
-                xloader_data_into_datastore,
-                [input],
-                title="retry xloader_data_into_datastore: resource: {} attempt {}".format(
-                    job_dict['metadata']['resource_id'], tries),
-                rq_kwargs=dict(timeout=retried_job_timeout)
+            retry_id = str(uuid.uuid4())
+            retry_dict = dict(
+                job_dict,
+                status='pending',
+                previous_job_id=job_id,
+                job_id=retry_id,
             )
-            return True
-    db.mark_job_as_errored(
-        job_id, traceback.format_tb(sys.exc_info()[2])[-1] + repr(e))
+            if callback_xloader_hook(
+                result_url=input['result_url'],
+                api_key=input['api_key'],
+                job_dict=retry_dict,
+            ):
+                job_dict['metadata']['tries'] = tries
+                try:
+                    enqueue_job(
+                        xloader_data_into_datastore,
+                        [input],
+                        title="retry xloader_data_into_datastore: resource: {} attempt {}".format(
+                            job_dict['metadata']['resource_id'], tries),
+                        rq_kwargs=dict(job_id=retry_id, timeout=retried_job_timeout)
+                    )
+                    return True
+                except Exception as enqueue_error:
+                    log.exception("Failed to enqueue retry %s for job %s", retry_id, job_id)
+                    # task_status now points to retry_id; roll it back to job_id so saved progress stays visible
+                    job_dict['previous_job_id'] = retry_id
+                    e = enqueue_error
+                    tb = sys.exc_info()[2]
+            else:
+                log.error("Could not record retry %s for job %s; not enqueueing", retry_id, job_id)
+    tb_line = traceback.format_tb(tb)[-1] if tb else ''
+    db.mark_job_as_errored(job_id, tb_line + repr(e))
     job_dict['status'] = 'error'
     job_dict['error'] = str(e)
     log.error('xloader error: %s, %s', e, traceback.format_exc())
     error_state['errored'] = True
 
 
-def xloader_data_into_datastore_(input, job_dict, logger):
+def _is_latest_job(job_id, resource_id):
+    """Whether no newer job was submitted for the resource."""
+    session = model.meta.create_local_session()
+    try:
+        raw_value = session.execute(
+            sa.select(model.TaskStatus.value).where(
+                model.TaskStatus.entity_id == resource_id,
+                model.TaskStatus.task_type == 'xloader',
+                model.TaskStatus.key == 'xloader',
+            )
+        ).scalar_one_or_none()
+    finally:
+        session.close()
+    if raw_value is None:
+        return True
+    return json.loads(raw_value or '{}').get('job_id') in (None, job_id)
+
+
+def xloader_data_into_datastore_(input, job_dict, logger, progress=None, on_complete=None):
     '''This function:
     * downloads the resource (metadata) from CKAN
     * downloads the data
@@ -243,8 +296,25 @@ def xloader_data_into_datastore_(input, job_dict, logger):
 
     (datapusher called this function 'push_to_datastore')
     '''
+    if job_dict is None:
+        job_dict = {}
+    if progress is None:
+        progress = JobProgress(None)
     validate_input(input)
 
+    resource_id = input['metadata']['resource_id']
+    job_id = job_dict.get('job_id')
+    with loader.take_turn(resource_id):
+        if job_id and not _is_latest_job(job_id, resource_id):
+            logger.info('Ignoring resource - a newer job loads resource %s.', resource_id)
+            return
+        _load_current_file(input, job_dict, logger, progress)
+        if on_complete is not None:
+            on_complete()
+
+
+def _load_current_file(input, job_dict, logger, progress):
+    '''Loads the file that the resource has now, whichever it had when the job was submitted.'''
     data = input['metadata']
 
     resource_id = data['resource_id']
@@ -255,6 +325,8 @@ def xloader_data_into_datastore_(input, job_dict, logger):
         # try again in 5 seconds just in case CKAN is slow at adding resource
         time.sleep(5)
         resource, dataset = get_resource_and_dataset(resource_id, api_key)
+    # xloader_hook loads the file again if it was replaced after this read
+    job_dict['last_modified'] = resource.get('last_modified')
     resource_ckan_url = '/dataset/{}/resource/{}' \
         .format(dataset['name'], resource['id'])
     logger.info('Express Load starting: %s', resource_ckan_url)
@@ -272,16 +344,18 @@ def xloader_data_into_datastore_(input, job_dict, logger):
         file_format = (resource.get('format') or '').lower()
         read_only_table = uploads_as_read_only_tables() and file_format in READ_ONLY_TABLE_FORMATS
         read_only = _read_only(resource) if read_only_table else {}
+        progress.file_hash = file_hash
         if (resource.get('hash') == file_hash
                 and not data.get('ignore_hash') and not read_only):
             logger.info('Ignoring resource - the file hash hasn\'t changed: '
                         '{hash}.'.format(hash=file_hash))
+            progress.keep_last(resource_id)
             return
         logger.info('File hash: %s', file_hash)
         resource['hash'] = file_hash
 
         if read_only_table and (file_format == 'dta' or resource.get('url_type') in ('upload', READ_ONLY_URL_TYPE)):
-            _load_read_only_table(tmp_file.name, file_format, resource, data, logger)
+            _load_read_only_table(tmp_file.name, file_format, resource, data, logger, progress)
             return
 
         def direct_load(allow_type_guessing=False):
@@ -328,6 +402,7 @@ def xloader_data_into_datastore_(input, job_dict, logger):
             logger.info('File Hash updated for resource: %s', resource['hash'])
 
         # Load it
+        progress.loading()
         logger.info('Loading CSV')
         # If ckanext.xloader.use_type_guessing is not configured, fall back to
         # deprecated ckanext.xloader.just_load_with_messytables
@@ -376,7 +451,29 @@ def _read_only(resource):
     return {'url_type': READ_ONLY_URL_TYPE} if resource.get('url_type') == 'upload' else {}
 
 
-def _load_read_only_table(filepath, file_format, resource, data, logger):
+def _set_read_only_if_current(resource, read_only):
+    """Set url_type to tabledesigner-ro only if the resource still holds the file this job read."""
+    if not resource.get('last_modified'):
+        update_resource(dict(read_only, id=resource['id']), patch_only=True)
+        return True
+    uploaded_at = datetime.datetime.fromisoformat(resource['last_modified']).replace(tzinfo=None)
+    try:
+        model.Package.get(resource['package_id'], for_update=True)
+        current = model.Session.execute(
+            sa.select(model.Resource.last_modified, model.Resource.url_type)
+            .where(model.Resource.id == resource['id'])
+        ).one_or_none()
+        if current is None or current.last_modified != uploaded_at or current.url_type != 'upload':
+            model.Session.rollback()
+            return False
+        update_resource(dict(read_only, id=resource['id']), patch_only=True)
+    except Exception:
+        model.Session.rollback()
+        raise
+    return True
+
+
+def _load_read_only_table(filepath, file_format, resource, data, logger, progress):
     '''Loads the rows of a CSV or .dta file into its table, made from the file when there is none.
 
     An existing table keeps its columns and table designer settings,
@@ -398,15 +495,30 @@ def _load_read_only_table(filepath, file_format, resource, data, logger):
         old_fields, fields = fields, None
     existing = fields is not None
     with ValidationReportWriter() as report:
+        def on_error(error):
+            report.write(error)
+            progress.error(error)
+
         try:
             _check_columns(fields, source.columns)
             if not existing:
                 fields = _with_descriptions(source.fields(), old_fields)
-            if read_only:
-                update_resource(dict(read_only, id=resource['id']), patch_only=True)
+            if read_only and not _set_read_only_if_current(resource, read_only) and not existing:
+                logger.info('Ignoring resource - a newer file replaced resource %s.', resource['id'])
+                return
             if not existing:
                 loader.create_empty_table(resource['id'], fields, logger)
-            result = loader.replace_rows(resource['id'], source.rows(fields), logger, on_error=report.write)
+            progress.loading(
+                total_rows=source.row_count,
+                total_bytes=os.path.getsize(filepath) if file_format == 'csv' else None,
+                validation=True,
+            )
+            if file_format == 'csv':
+                chunks = source.rows(fields, on_progress=progress.bytes_read)
+            else:
+                chunks = source.rows(fields)
+            result = loader.replace_rows(
+                resource['id'], chunks, logger, on_error=on_error, on_progress=progress.rows)
         except JobError:
             if read_only and existing:
                 _notify_refused_upload(resource)
@@ -743,7 +855,13 @@ def callback_xloader_hook(result_url, api_key, job_dict):
     except requests.ConnectionError:
         return False
 
-    return result.status_code == requests.codes.ok
+    if result.status_code != requests.codes.ok:
+        return False
+    try:
+        body = result.json()
+    except ValueError:
+        return True
+    return not isinstance(body, dict) or body.get('result') is not False
 
 
 def validate_input(input):

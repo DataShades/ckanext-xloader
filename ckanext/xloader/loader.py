@@ -1,6 +1,7 @@
 'Load a CSV into postgres'
 from __future__ import absolute_import
 
+import contextlib
 import datetime
 from enum import Enum
 import io
@@ -327,6 +328,7 @@ class CsvFile:
     def __init__(self, filepath, mimetype, logger):
         _file_format, _decoding_result, header_offset, headers, stream = _read_metadata(filepath, mimetype, logger)
         self.filepath = filepath
+        self.row_count = None
         self.columns = _column_names(headers)
         self.layout = _csv_layout(headers, header_offset, stream)
         self.details = {}
@@ -338,9 +340,9 @@ class CsvFile:
         add_table_designer_types(fields)
         return fields
 
-    def rows(self, fields):
+    def rows(self, fields, on_progress=None):
         strip = [field['id'] for field in fields if field.get('strip_extra_white', True)]
-        return read_csv_rows(self.filepath, self.layout, self.columns, strip)
+        return read_csv_rows(self.filepath, self.layout, self.columns, strip, on_progress)
 
 
 def _read_existing_fields(resource_id):
@@ -778,6 +780,16 @@ def send_resource_to_datastore(resource_id, headers, records):
                           .format(str(e)))
 
 
+@contextlib.contextmanager
+def take_turn(resource_id):
+    '''Waits until no other load of the resource runs, and holds back the next one until this one ends.'''
+    with get_write_engine().begin() as connection:
+        # this connection has nothing else to do, however long the load takes
+        connection.execute(sa.text("SET LOCAL idle_in_transaction_session_timeout = 0"))
+        connection.execute(sa.text('SELECT pg_advisory_xact_lock(hashtext(:id))'), {'id': resource_id})
+        yield
+
+
 def create_empty_table(resource_id, fields, logger):
     '''Creates an empty DataStore table with these fields, in place of any existing one.'''
     delete_datastore_resource(resource_id)
@@ -797,7 +809,7 @@ def create_empty_table(resource_id, fields, logger):
 _VALIDATION_PG_ERRORS = (psycopg2.DataError, psycopg2.IntegrityError, RaiseException)
 
 
-def replace_rows(resource_id, chunks, logger, on_error=None):
+def replace_rows(resource_id, chunks, logger, on_error=None, on_progress=None):
     '''Replaces the rows of a table with those of the pandas chunks, in one transaction.
 
     Readers see the old rows until the load ends. Clean chunks take the fast
@@ -848,6 +860,8 @@ def replace_rows(resource_id, chunks, logger, on_error=None):
                         if on_error is not None:
                             on_error(error)
                 logger.info('Loaded %s rows', loaded)
+                if on_progress is not None:
+                    on_progress(loaded, failed, errors_count)
     return {
         'rows_loaded': loaded,
         'rows_failed': failed,
