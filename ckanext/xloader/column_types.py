@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Iterator
 
 import pandas as pd
+from pandas.io.common import infer_compression
 
 from .job_exceptions import LoaderError
 
@@ -77,12 +78,18 @@ def read_csv_types(filepath: str, layout: CsvLayout) -> list[str]:
     return [_most_general(types) for types in found]
 
 
-def read_csv_rows(filepath: str, layout: CsvLayout, columns: list[str], strip: list[str]) -> Iterator[pd.DataFrame]:
+def read_csv_rows(
+    filepath: str,
+    layout: CsvLayout,
+    columns: list[str],
+    strip: list[str],
+    on_progress=None,
+) -> Iterator[pd.DataFrame]:
     """The rows of a CSV file as text, in chunks of its named columns, called `columns`.
 
     The cells of the `strip` columns lose their leading and trailing spaces, and cells left empty are missing.
     """
-    for chunk in _read_chunks(filepath, layout):
+    for chunk in _read_chunks(filepath, layout, on_progress):
         chunk = chunk.set_axis(columns, axis=1)
         for name in strip:
             stripped = chunk[name].str.strip()
@@ -90,7 +97,7 @@ def read_csv_rows(filepath: str, layout: CsvLayout, columns: list[str], strip: l
         yield chunk
 
 
-def _read_chunks(filepath: str, layout: CsvLayout) -> Iterator[pd.DataFrame]:
+def _read_chunks(filepath: str, layout: CsvLayout, on_progress=None) -> Iterator[pd.DataFrame]:
     """The rows after the header in chunks of the named columns, as text, as xloader reads CSV files.
 
     Rows without values are skipped. Only empty cells are missing, and bytes the file's encoding
@@ -99,14 +106,15 @@ def _read_chunks(filepath: str, layout: CsvLayout) -> Iterator[pd.DataFrame]:
     """
     unnamed = [index for index in range(layout.width) if index not in layout.named]
     to_skip = layout.header_row + 1
-    with pd.read_csv(
-        filepath,
+    with open(filepath, "rb") as raw_file, pd.read_csv(
+        raw_file,
         sep=layout.delimiter,
         header=None,
         names=range(layout.width),
         index_col=False,
         encoding=layout.encoding,
         encoding_errors=_FALLBACK_ERRORS,
+        compression=infer_compression(filepath, "infer"),
         dtype=str,
         keep_default_na=False,
         na_values=[""],
@@ -116,6 +124,8 @@ def _read_chunks(filepath: str, layout: CsvLayout) -> Iterator[pd.DataFrame]:
     ) as chunks:
         try:
             for chunk in chunks:
+                if on_progress is not None:
+                    on_progress(raw_file.tell())
                 if to_skip:
                     chunk = chunk[~_is_header_blank(chunk, layout.skip_initial_space)]
                     skipped = min(to_skip, len(chunk))

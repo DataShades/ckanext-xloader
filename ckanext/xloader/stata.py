@@ -33,6 +33,7 @@ class DtaFile:
         self.filepath = filepath
         _rows, self._meta = pyreadstat.read_dta(filepath, metadataonly=True)
         self.columns = list(self._meta.column_names)
+        self.row_count = self._meta.number_rows
         self.details = _details(filepath, self._meta)
 
     def fields(self) -> list[dict[str, Any]]:

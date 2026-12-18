@@ -1,4 +1,8 @@
+import json
+import threading
+
 import pytest
+from ckan import model
 from ckan.plugins import toolkit
 try:
     from unittest import mock
@@ -193,6 +197,365 @@ class TestAction(object):
             key="xloader",
         )
         assert task_status["state"] == "complete"
+
+    @pytest.mark.parametrize("status", ["complete", "error"])
+    @pytest.mark.parametrize("newer_state", ["pending", "running", "complete"])
+    def test_xloader_hook_ignores_the_end_of_an_older_job(self, newer_state, status):
+        user = factories.User()
+        res = factories.Resource(user=user, format="csv")
+        task = {"entity_id": res["id"], "task_type": "xloader", "key": "xloader"}
+        helpers.call_action(
+            "task_status_update",
+            entity_type="resource",
+            value=json.dumps({"job_id": "newer"}),
+            error="{}",
+            state=newer_state,
+            **task
+        )
+
+        helpers.call_action(
+            "xloader_hook",
+            context=dict(user=user["name"]),
+            metadata={"resource_id": res["id"]},
+            status=status,
+            error="Bad file" if status == "error" else None,
+            job_id="older",
+        )
+
+        task_status = helpers.call_action("task_status_show", **task)
+        assert task_status["state"] == newer_state
+        assert task_status["error"] == "{}"
+        assert json.loads(task_status["value"]) == {"job_id": "newer"}
+
+    def test_a_file_replaced_while_the_views_are_created_keeps_its_waiting_job(self):
+        user = factories.User()
+        res = factories.Resource(user=user, format="csv")
+        task = {"entity_id": res["id"], "task_type": "xloader", "key": "xloader"}
+
+        def submit(job_id, state):
+            helpers.call_action(
+                "task_status_update", entity_type="resource", value=json.dumps({"job_id": job_id}), error="{}",
+                state=state, **task)
+
+        def replace_file(context, data_dict):
+            submit("newer", "pending")
+
+        submit("older", "running")
+        # looked up once, so that CKAN's actions are loaded before one is replaced
+        toolkit.get_action("resource_create_default_resource_views")
+        with mock.patch.dict("ckan.logic._actions", resource_create_default_resource_views=replace_file):
+            helpers.call_action(
+                "xloader_hook",
+                context=dict(user=user["name"]),
+                metadata={"resource_id": res["id"]},
+                status="complete",
+                job_id="older",
+            )
+
+        task_status = helpers.call_action("task_status_show", **task)
+        assert task_status["state"] == "pending"
+        assert json.loads(task_status["value"]) == {"job_id": "newer"}
+
+    @pytest.mark.parametrize("newer_state", ["running", "complete"])
+    def test_an_older_job_does_not_load_the_file_of_the_newer_one_again(self, newer_state):
+        user = factories.User()
+        res = factories.Resource(user=user, format="csv", last_modified="2026-01-02T00:00:00")
+        helpers.call_action(
+            "task_status_update",
+            entity_id=res["id"],
+            entity_type="resource",
+            task_type="xloader",
+            key="xloader",
+            value=json.dumps({"job_id": "newer"}),
+            error="{}",
+            state=newer_state,
+        )
+
+        with mock.patch("ckanext.xloader.utils.get_xloader_user_apitoken", return_value="token"), \
+                mock.patch("ckanext.xloader.action.enqueue_job", return_value=mock.Mock(id="again")) as enqueue_mock:
+            helpers.call_action(
+                "xloader_hook",
+                context=dict(user=user["name"]),
+                metadata={"resource_id": res["id"]},
+                status="complete",
+                job_id="older",
+                last_modified="2026-01-01T00:00:00",
+            )
+
+        assert not enqueue_mock.called
+
+    @pytest.mark.parametrize("newer_state", ["pending", "running", "complete"])
+    @pytest.mark.parametrize(
+        ("status", "job_id", "previous_job_id"),
+        [
+            ("running", "older", None),
+            ("pending", "older-retry", "older"),
+            ("pending", "older-retry", None),
+        ],
+    )
+    def test_xloader_hook_ignores_older_running_and_retry_pending(self, newer_state, status, job_id, previous_job_id):
+        user = factories.User()
+        res = factories.Resource(user=user, format="csv")
+        task = {"entity_id": res["id"], "task_type": "xloader", "key": "xloader"}
+        helpers.call_action(
+            "task_status_update",
+            entity_type="resource",
+            value=json.dumps({"job_id": "newer"}),
+            error="{}",
+            state=newer_state,
+            **task
+        )
+
+        payload = {
+            "metadata": {"resource_id": res["id"]},
+            "status": status,
+            "job_id": job_id,
+        }
+        if previous_job_id is not None:
+            payload["previous_job_id"] = previous_job_id
+
+        helpers.call_action("xloader_hook", context=dict(user=user["name"]), **payload)
+
+        task_status = helpers.call_action("task_status_show", **task)
+        assert task_status["state"] == newer_state
+        assert json.loads(task_status["value"]) == {"job_id": "newer"}
+
+    def test_xloader_hook_accepts_retry_from_current_job(self):
+        user = factories.User()
+        res = factories.Resource(user=user, format="csv")
+        task = {"entity_id": res["id"], "task_type": "xloader", "key": "xloader"}
+        helpers.call_action(
+            "task_status_update",
+            entity_type="resource",
+            value=json.dumps({"job_id": "current", "submitted": "2026-12-01 10:00:00"}),
+            error="{}",
+            state="running",
+            **task
+        )
+
+        helpers.call_action(
+            "xloader_hook",
+            context=dict(user=user["name"]),
+            metadata={"resource_id": res["id"]},
+            status="pending",
+            job_id="retry-1",
+            previous_job_id="current",
+        )
+
+        task_status = helpers.call_action("task_status_show", **task)
+        assert task_status["state"] == "pending"
+        assert json.loads(task_status["value"]) == {
+            "job_id": "retry-1",
+            "submitted": "2026-12-01 10:00:00",
+        }
+
+    @pytest.mark.ckan_config("ckanext.xloader.api_token", "token")
+    def test_submit_records_pending_before_enqueue_and_keeps_fast_running(self):
+        user = factories.User()
+        res = factories.Resource(user=user, format="aaa")
+        task_key = {"entity_id": res["id"], "task_type": "xloader", "key": "xloader"}
+        seen_before_enqueue = {}
+
+        def fast_worker_enqueue(fn, args, **kwargs):
+            job_id = kwargs["rq_kwargs"]["job_id"]
+            current = helpers.call_action("task_status_show", **task_key)
+            seen_before_enqueue["state"] = current["state"]
+            seen_before_enqueue["value"] = json.loads(current["value"])
+            helpers.call_action(
+                "xloader_hook",
+                context=dict(user=user["name"]),
+                metadata={"resource_id": res["id"]},
+                status="running",
+                job_id=job_id,
+            )
+            return mock.MagicMock(id=job_id)
+
+        with mock.patch("ckanext.xloader.action.enqueue_job", side_effect=fast_worker_enqueue):
+            assert helpers.call_action(
+                "xloader_submit",
+                context=dict(user=user["name"]),
+                resource_id=res["id"],
+            ) is True
+
+        assert seen_before_enqueue["state"] == "pending"
+        assert seen_before_enqueue["value"]["job_id"]
+        after = helpers.call_action("task_status_show", **task_key)
+        assert after["state"] == "running"
+        assert json.loads(after["value"])["job_id"] == seen_before_enqueue["value"]["job_id"]
+
+    @pytest.mark.ckan_config("ckanext.xloader.api_token", "token")
+    def test_submit_resets_task_when_enqueue_fails(self):
+        user = factories.User()
+        res = factories.Resource(user=user, format="aaa")
+        task_key = {"entity_id": res["id"], "task_type": "xloader", "key": "xloader"}
+        action._save_pending_task(model, res["id"], "older", "2026-12-01 10:00:00")
+        helpers.call_action(
+            "xloader_hook",
+            context=dict(user=user["name"]),
+            metadata={"resource_id": res["id"]},
+            status="running",
+            job_id="older",
+        )
+
+        with mock.patch("ckanext.xloader.action.enqueue_job", side_effect=RuntimeError("redis down")):
+            assert helpers.call_action(
+                "xloader_submit",
+                context=dict(user=user["name"]),
+                resource_id=res["id"],
+            ) is False
+
+        after = helpers.call_action("task_status_show", **task_key)
+        assert after["state"] == "submitting"
+        failed_job_id = json.loads(after["value"])["job_id"]
+        assert failed_job_id and failed_job_id != "older"
+
+        # The superseded older job cannot overwrite the failed submit's task status.
+        assert helpers.call_action(
+            "xloader_hook",
+            context=dict(user=user["name"]),
+            metadata={"resource_id": res["id"]},
+            status="complete",
+            job_id="older",
+        ) is False
+        still = helpers.call_action("task_status_show", **task_key)
+        assert still["state"] == "submitting"
+        assert json.loads(still["value"])["job_id"] == failed_job_id
+
+    @pytest.mark.ckan_config("ckanext.xloader.api_token", "token")
+    def test_submit_failed_enqueue_does_not_reset_newer_job(self):
+        user = factories.User()
+        res = factories.Resource(user=user, format="aaa")
+        task_key = {"entity_id": res["id"], "task_type": "xloader", "key": "xloader"}
+
+        def replace_then_fail(*args, **kwargs):
+            action._save_pending_task(model, res["id"], "newer", "2026-12-02 10:00:00")
+            raise RuntimeError("redis down")
+
+        with mock.patch("ckanext.xloader.action.enqueue_job", side_effect=replace_then_fail):
+            assert helpers.call_action(
+                "xloader_submit",
+                context=dict(user=user["name"]),
+                resource_id=res["id"],
+            ) is False
+
+        after = helpers.call_action("task_status_show", **task_key)
+        assert after["state"] == "pending"
+        assert json.loads(after["value"]) == {
+            "job_id": "newer",
+            "submitted": "2026-12-02 10:00:00",
+        }
+
+    def test_xloader_hook_row_lock_prevents_stale_overwrite_of_newer_submit(self):
+        user = factories.User()
+        res = factories.Resource(user=user, format="csv")
+        task_key = {"entity_id": res["id"], "task_type": "xloader", "key": "xloader"}
+        action._save_pending_task(model, res["id"], "older", "2026-12-01 10:00:00")
+        helpers.call_action(
+            "xloader_hook",
+            context=dict(user=user["name"]),
+            metadata={"resource_id": res["id"]},
+            status="running",
+            job_id="older",
+        )
+
+        hook_locked = threading.Event()
+        submit_done = threading.Event()
+        submit_errors = []
+        raced_past_lock = []
+        real_loads = json.loads
+
+        def concurrent_submit():
+            try:
+                hook_locked.wait(timeout=5)
+                action._save_pending_task(model, res["id"], "newer", "2026-12-02 10:00:00")
+            except Exception as exc:
+                submit_errors.append(exc)
+            finally:
+                submit_done.set()
+
+        def pause_while_locked(raw):
+            parsed = real_loads(raw)
+            if not hook_locked.is_set() and parsed.get("job_id") == "older":
+                hook_locked.set()
+                # Wait briefly so a concurrent submit would overtake if the row were not locked.
+                raced_past_lock.append(submit_done.wait(timeout=0.2))
+            return parsed
+
+        worker = threading.Thread(target=concurrent_submit)
+        worker.start()
+        try:
+            with mock.patch("ckanext.xloader.action.json.loads", side_effect=pause_while_locked):
+                helpers.call_action(
+                    "xloader_hook",
+                    context=dict(user=user["name"]),
+                    metadata={"resource_id": res["id"]},
+                    status="complete",
+                    job_id="older",
+                )
+        finally:
+            hook_locked.set()
+            worker.join(timeout=5)
+
+        assert not submit_errors
+        assert raced_past_lock == [False]
+        after = helpers.call_action("task_status_show", **task_key)
+        assert after["state"] == "pending"
+        assert json.loads(after["value"]) == {
+            "job_id": "newer",
+            "submitted": "2026-12-02 10:00:00",
+        }
+
+    def test_xloader_hook_returns_false_for_stale_and_rolls_back_failed_retry_error(self):
+        user = factories.User()
+        res = factories.Resource(user=user, format="csv")
+        task_key = {"entity_id": res["id"], "task_type": "xloader", "key": "xloader"}
+        action._save_pending_task(model, res["id"], "retry-1", "2026-12-01 10:00:00")
+
+        # An unrelated older job is rejected with False.
+        accepted = helpers.call_action(
+            "xloader_hook",
+            context=dict(user=user["name"]),
+            metadata={"resource_id": res["id"]},
+            status="pending",
+            job_id="older-retry",
+            previous_job_id="older",
+        )
+        assert accepted is False
+
+        # Rolling back from retry-1 to job-1 on error succeeds and preserves submitted.
+        rolled_back = helpers.call_action(
+            "xloader_hook",
+            context=dict(user=user["name"]),
+            metadata={"resource_id": res["id"]},
+            status="error",
+            error="redis down",
+            job_id="job-1",
+            previous_job_id="retry-1",
+        )
+        assert rolled_back is True
+        after = helpers.call_action("task_status_show", **task_key)
+        assert after["state"] == "error"
+        assert after["error"] == "redis down"
+        assert json.loads(after["value"]) == {
+            "job_id": "job-1",
+            "submitted": "2026-12-01 10:00:00",
+        }
+
+        # Once a newer submit takes over, a stale retry rollback is ignored.
+        action._save_pending_task(model, res["id"], "job-2", "2026-12-02 10:00:00")
+        stale_rollback = helpers.call_action(
+            "xloader_hook",
+            context=dict(user=user["name"]),
+            metadata={"resource_id": res["id"]},
+            status="error",
+            error="redis down",
+            job_id="job-1",
+            previous_job_id="retry-1",
+        )
+        assert stale_rollback is False
+        current = helpers.call_action("task_status_show", **task_key)
+        assert current["state"] == "pending"
+        assert json.loads(current["value"])["job_id"] == "job-2"
 
     def test_status(self):
 
